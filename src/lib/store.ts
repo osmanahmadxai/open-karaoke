@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { api, type AudioStatus, type Score, type SeparateProgress, type SongInfo, type SongMeta, type Tick, type ToolStatus } from "./api";
+import { api, type AudioStatus, type MicRef, type Score, type SeparateProgress, type SongInfo, type SongMeta, type Tick, type ToolStatus } from "./api";
 import type { Line } from "./lrc";
 import { removeFromLibrary, restoreToLibrary } from "./library";
 import { resetMatch, scoreFrames } from "./melody";
@@ -62,6 +62,8 @@ export interface AudioPrefs {
   input: string | null;
   output: string | null;
   buffer: number | null;
+  /** Team battle mics; null = automatic (the solo mic's channels, e.g. SingStar blue / red). */
+  teamMics?: { blue: MicRef | null; red: MicRef | null };
 }
 
 const PERSIST_KEY = "openkaraoke.params.v1";

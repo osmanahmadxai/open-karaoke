@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useStore } from "../lib/store";
 import { lyricsKnown } from "../lib/loader";
-import { cycleComplete, ROUND_POINTS, TEAMS, useTeams, type Team } from "../lib/teams";
+import { cycleComplete, ROUND_POINTS, teamMicProblem, TEAMS, useTeams, type Team } from "../lib/teams";
 import { isSingStar } from "./Settings";
 
 const LABEL: Record<Team, string> = { blue: "Blue team", red: "Red team" };
@@ -79,7 +79,8 @@ export function Teams() {
   const done = useTeams((s) => TEAMS.reduce((n, t) => n + s.players[t].filter((p) => s.sung[t].includes(p)).length, 0));
   const history = useStore((s) => s.history.length);
   const audio = useStore((s) => s.audio);
-  const duelMic = audio && !audio.inputError && audio.inputChannels >= 2;
+  const micProblem = teamMicProblem(audio);
+  const set = useStore((s) => s.set);
 
   return (
     <div className="teams-view">
@@ -90,11 +91,14 @@ export function Teams() {
         Each round picks one singer per team and a random song from “Sung recently”. Blue sings on the blue mic, red on the red one. Everybody sings once
         before anyone sings again, and the best score wins a point for their team.
       </p>
-      {!duelMic && (
+      {micProblem && (
         <div className="teams-warn">
-          {audio?.input && isSingStar(audio.input)
+          {audio?.input && isSingStar(audio.input) && audio.inputChannels < 2
             ? "The SingStar adapter is open as a single channel. Reconnect it in Audio setup."
-            : "Select the SingStar adapter (USBMIC) in Audio setup so each team has its own mic."}
+            : micProblem}{" "}
+          <button className="link" onClick={() => set({ settingsOpen: true })}>
+            Open Audio setup
+          </button>
         </div>
       )}
       {ready && (

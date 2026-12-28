@@ -5,6 +5,11 @@
 //! with the backing track. Nothing on either audio thread locks or allocates
 //! in the steady state. cpal streams are not `Send` on every platform, so a
 //! dedicated host thread owns them and rebuilds them on device changes.
+//!
+//! Several input devices can be open at once (the solo mic plus each team's
+//! mic in a team battle). Each has its own stream, its own clock and its own
+//! ring + jitter buffer into the output; one device can serve both teams
+//! (the SingStar adapter: one channel each).
 
 use super::chain::{PitchFrame, VocalChain};
 use super::fx::Limiter;
@@ -14,7 +19,7 @@ use cpal::{FromSample, SampleFormat, SizedSample};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -127,9 +132,31 @@ pub struct Shared {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceList {
     pub inputs: Vec<String>,
+    /// Channels each input delivers, in the order of `inputs` (SingStar: 2).
+    pub input_channels: Vec<u16>,
     pub outputs: Vec<String>,
     pub default_input: Option<String>,
     pub default_output: Option<String>,
+}
+
+/// A team's microphone: an input device, and which of its channels.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MicRef {
+    pub device: String,
+    /// Channel of the device (SingStar: 0 = blue, 1 = red); -1 = all, mixed.
+    pub channel: i32,
+}
+
+/// The microphone a team ended up with.
+#[derive(Clone, Serialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerMic {
+    pub device: Option<String>,
+    pub channel: i32,
+    /// Chosen automatically (no team mic set in Audio setup).
+    pub auto: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Serialize, Debug, Default)]
@@ -141,6 +168,8 @@ pub struct AudioStatus {
     pub input_error: Option<String>,
     /// Channels the microphone delivers (2 for the SingStar adapter).
     pub input_channels: u16,
+    /// Team mics for two-player mode: blue, red.
+    pub players: Vec<PlayerMic>,
     pub buffer: Option<u32>,
     pub latency_ms: f32,
 }
@@ -150,6 +179,8 @@ pub struct DeviceChoice {
     pub input: Option<String>,
     pub output: Option<String>,
     pub buffer: Option<u32>,
+    /// Blue and red team mics; `None` = automatic (the solo mic's channels).
+    pub players: [Option<MicRef>; 2],
 }
 
 struct OpenReq {
@@ -170,9 +201,16 @@ pub struct Engine {
     buf_garbage_tx: Sender<Arc<Vec<f32>>>,
     take: Mutex<Option<Arc<Vec<f32>>>>,
     current: Mutex<Option<Arc<Track>>>,
-    pub frames: Mutex<Option<HeapCons<StampedFrame>>>,
+    /// Pitch frames, one ring per open input device.
+    pub frames: Mutex<Vec<HeapCons<StampedFrame>>>,
     recorder: Mutex<Option<(PathBuf, thread::JoinHandle<Result<(), String>>)>>,
     status: Mutex<AudioStatus>,
+}
+
+/// The SingStar USB adapter reports itself as "USBMIC" (same test as the UI).
+fn is_singstar(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("usbmic") || n.contains("singstar")
 }
 
 fn device_name(d: &cpal::Device) -> String {
@@ -181,14 +219,14 @@ fn device_name(d: &cpal::Device) -> String {
 
 pub fn list_devices() -> DeviceList {
     let host = cpal::default_host();
-    let names = |it: Result<_, _>| -> Vec<String> {
+    let unique = |it: Result<_, _>| -> Vec<cpal::Device> {
         match it {
             Ok(iter) => {
-                let mut v: Vec<String> = Vec::new();
+                let mut v: Vec<cpal::Device> = Vec::new();
                 for d in iter {
                     let n = device_name(&d);
-                    if !v.contains(&n) {
-                        v.push(n);
+                    if !v.iter().any(|x| device_name(x) == n) {
+                        v.push(d);
                     }
                 }
                 v
@@ -196,9 +234,12 @@ pub fn list_devices() -> DeviceList {
             Err(_) => Vec::new(),
         }
     };
+    let inputs = unique(host.input_devices().map(|i| i.collect::<Vec<_>>().into_iter()));
+    let outputs = unique(host.output_devices().map(|i| i.collect::<Vec<_>>().into_iter()));
     DeviceList {
-        inputs: names(host.input_devices().map(|i| i.collect::<Vec<_>>().into_iter())),
-        outputs: names(host.output_devices().map(|i| i.collect::<Vec<_>>().into_iter())),
+        input_channels: inputs.iter().map(|d| d.default_input_config().map(|c| c.channels()).unwrap_or(1)).collect(),
+        inputs: inputs.iter().map(device_name).collect(),
+        outputs: outputs.iter().map(device_name).collect(),
         default_input: host.default_input_device().map(|d| device_name(&d)),
         default_output: host.default_output_device().map(|d| device_name(&d)),
     }
@@ -256,7 +297,7 @@ impl Engine {
             buf_garbage_tx,
             take: Mutex::new(None),
             current: Mutex::new(None),
-            frames: Mutex::new(None),
+            frames: Mutex::new(Vec::new()),
             recorder: Mutex::new(None),
             status: Mutex::new(AudioStatus::default()),
         });
@@ -265,7 +306,7 @@ impl Engine {
         thread::Builder::new()
             .name("audio-host".into())
             .spawn(move || {
-                let mut streams: Option<(cpal::Stream, Option<cpal::Stream>)> = None;
+                let mut streams: Option<(cpal::Stream, Vec<cpal::Stream>)> = None;
                 while let Ok(req) = host_rx.recv() {
                     let Some(engine) = weak.upgrade() else { break };
                     streams = None;
@@ -440,7 +481,7 @@ impl Engine {
         self.take.lock().unwrap().clone()
     }
 
-    fn build_streams(&self, choice: &DeviceChoice) -> Result<((cpal::Stream, Option<cpal::Stream>), AudioStatus), String> {
+    fn build_streams(&self, choice: &DeviceChoice) -> Result<((cpal::Stream, Vec<cpal::Stream>), AudioStatus), String> {
         let host = cpal::default_host();
         let find = |name: &Option<String>, input: bool| -> Option<cpal::Device> {
             let name = name.as_ref()?;
@@ -464,11 +505,112 @@ impl Engine {
         };
         self.shared.sample_rate.store(sr, Relaxed);
 
-        let vocal_rb = HeapRb::<f32>::new(sr as usize); // 0.5 s stereo
-        let (vocal_prod, vocal_cons) = vocal_rb.split();
-        let frame_rb = HeapRb::<StampedFrame>::new(4096);
-        let (frame_prod, frame_cons) = frame_rb.split();
-        *self.frames.lock().unwrap() = Some(frame_cons);
+        let mut status = AudioStatus {
+            sample_rate: sr,
+            output: device_name(&out_dev),
+            buffer,
+            ..Default::default()
+        };
+
+        // Inputs: the solo mic first, then any other device a team mic is on.
+        let mut pending: Vec<PendingInput> = Vec::new();
+        match find(&choice.input, true).or_else(|| host.default_input_device()) {
+            None => status.input_error = Some("No microphone found".into()),
+            Some(dev) => {
+                let name = device_name(&dev);
+                status.input = Some(name.clone());
+                match input_config(&dev, sr) {
+                    Ok(cfg) => {
+                        status.input_channels = cfg.channels();
+                        pending.push(PendingInput { dev, name, cfg, main: true, routes: [None, None] });
+                    }
+                    Err(e) => status.input_error = Some(e),
+                }
+            }
+        }
+        let solo = pending.first().map(|p| (p.name.clone(), p.cfg.channels()));
+        for p in 0..2 {
+            let mut mic = PlayerMic { auto: choice.players[p].is_none(), channel: -1, ..Default::default() };
+            let want = match &choice.players[p] {
+                Some(r) => Some((r.device.clone(), r.channel)),
+                // Automatic: the SingStar adapter gives each team one of its
+                // mics (left = blue, right = red). Any other solo mic only
+                // serves blue: the channels of e.g. a laptop mic array all
+                // hear the same voice, which would make a fake duel.
+                None => match &solo {
+                    Some((name, ch)) if *ch >= 2 && is_singstar(name) => Some((name.clone(), p as i32)),
+                    Some((name, _)) if p == 0 => Some((name.clone(), -1)),
+                    Some(_) => {
+                        mic.error = Some("no second mic chosen".into());
+                        None
+                    }
+                    None => {
+                        mic.error = Some("no microphone".into());
+                        None
+                    }
+                },
+            };
+            if let Some((name, channel)) = want {
+                mic.device = Some(name.clone());
+                mic.channel = channel;
+                let idx = match pending.iter().position(|x| x.name == name) {
+                    Some(i) => Some(i),
+                    None => match find(&Some(name.clone()), true) {
+                        None => {
+                            mic.error = Some("not connected".into());
+                            None
+                        }
+                        Some(dev) => match input_config(&dev, sr) {
+                            Ok(cfg) => {
+                                pending.push(PendingInput { dev, name, cfg, main: false, routes: [None, None] });
+                                Some(pending.len() - 1)
+                            }
+                            Err(e) => {
+                                mic.error = Some(e);
+                                None
+                            }
+                        },
+                    },
+                };
+                if let Some(i) = idx {
+                    let n = pending[i].cfg.channels() as i32;
+                    if channel >= n {
+                        mic.error = Some(format!("the device has only {n} channel{}", if n == 1 { "" } else { "s" }));
+                    } else {
+                        pending[i].routes[p] = Some(channel);
+                    }
+                }
+            }
+            status.players.push(mic);
+        }
+
+        let mut in_streams = Vec::new();
+        let mut vocals = Vec::new();
+        let mut frame_cons = Vec::new();
+        let mut main_ok = false;
+        for pi in pending.into_iter().filter(|p| p.main || p.routes.iter().any(Option::is_some)) {
+            let (vocal_prod, vocal_cons) = HeapRb::<f32>::new(sr as usize).split(); // 0.5 s stereo
+            let (frame_prod, fc) = HeapRb::<StampedFrame>::new(4096).split();
+            let (main, routes) = (pi.main, pi.routes);
+            match self.build_input(&pi.dev, pi.cfg, sr, buffer, main, routes, vocal_prod, frame_prod) {
+                Ok(s) => {
+                    in_streams.push((s, main, routes));
+                    vocals.push((vocal_cons, super::jitter::Jitter::new(sr)));
+                    frame_cons.push(fc);
+                }
+                Err(e) => {
+                    if main {
+                        status.input_error = Some(e.clone());
+                    }
+                    for (p, r) in routes.iter().enumerate() {
+                        if r.is_some() {
+                            status.players[p].error = Some(e.clone());
+                        }
+                    }
+                }
+            }
+        }
+        *self.frames.lock().unwrap() = frame_cons;
 
         let output = OutputState {
             shared: self.shared.clone(),
@@ -476,11 +618,11 @@ impl Engine {
             garbage: self.garbage_tx.clone(),
             track: None,
             pos: self.shared.position.load(Relaxed),
-            vocal: vocal_cons,
-            jitter: super::jitter::Jitter::new(sr),
+            vocals,
             recorder: None,
             mix: Vec::with_capacity(16_384),
             vocal_tmp: vec![0.0; 16_384],
+            vocal_one: vec![0.0; 16_384],
             rec_tmp: Vec::with_capacity(16_384),
             limiter: Limiter::new(sr as f32),
             drone: Drone::new(sr),
@@ -500,57 +642,47 @@ impl Engine {
         }?;
         out_stream.play().map_err(|e| e.to_string())?;
 
-        let mut status = AudioStatus {
-            sample_rate: sr,
-            output: device_name(&out_dev),
-            buffer,
-            ..Default::default()
-        };
-
-        let in_dev = find(&choice.input, true).or_else(|| host.default_input_device());
-        let in_stream = match in_dev {
-            None => {
-                status.input_error = Some("No microphone found".into());
-                None
-            }
-            Some(dev) => {
-                status.input = Some(device_name(&dev));
-                match self.build_input(&dev, sr, buffer, vocal_prod, frame_prod) {
-                    Ok((s, ch)) => {
-                        status.input_channels = ch;
-                        Some(s)
+        // Mics start once the output runs, so no stale backlog builds up.
+        let mut started = Vec::new();
+        for (s, main, routes) in in_streams {
+            match s.play() {
+                Ok(()) => {
+                    main_ok |= main;
+                    started.push(s);
+                }
+                Err(e) => {
+                    let e = format!("Microphone: {e}");
+                    if main {
+                        status.input_error = Some(e.clone());
                     }
-                    Err(e) => {
-                        status.input_error = Some(e);
-                        None
+                    for (p, r) in routes.iter().enumerate() {
+                        if r.is_some() {
+                            status.players[p].error = Some(e.clone());
+                        }
                     }
                 }
             }
-        };
-        self.shared.input_ok.store(in_stream.is_some(), Relaxed);
+        }
+        self.shared.input_ok.store(main_ok, Relaxed);
         status.latency_ms = self.shared.chain_latency.load(Relaxed) as f32 / sr as f32 * 1000.0
             + 2.0 * buffer.unwrap_or(512) as f32 / sr as f32 * 1000.0;
-        Ok(((out_stream, in_stream), status))
+        Ok(((out_stream, started), status))
     }
 
+    /// Build (but don't start) the stream of one input device. `main` = the
+    /// solo mic; `routes` = the channel each team sings on, if on this device.
+    #[allow(clippy::too_many_arguments)]
     fn build_input(
         &self,
         dev: &cpal::Device,
+        supported: cpal::SupportedStreamConfig,
         sr: u32,
         buffer: Option<u32>,
+        main: bool,
+        routes: [Option<i32>; 2],
         vocal: HeapProd<f32>,
         frames: HeapProd<StampedFrame>,
-    ) -> Result<(cpal::Stream, u16), String> {
-        // Prefer a config at the output rate so no resampling is needed.
-        let same_rate = dev.supported_input_configs().ok().and_then(|cfgs| {
-            let mut v: Vec<_> = cfgs.filter(|c| c.min_sample_rate() <= sr && c.max_sample_rate() >= sr).collect();
-            v.sort_by_key(|c| (c.sample_format() != SampleFormat::F32, c.channels()));
-            v.into_iter().next().map(|c| c.with_sample_rate(sr))
-        });
-        let supported = match same_rate {
-            Some(c) => c,
-            None => dev.default_input_config().map_err(|e| format!("Microphone: {e}"))?,
-        };
+    ) -> Result<cpal::Stream, String> {
         let in_sr = supported.sample_rate();
         let buffer = buffer.and_then(|b| match supported.buffer_size() {
             cpal::SupportedBufferSize::Range { min, max } if b >= *min && b <= *max => Some(b),
@@ -561,44 +693,72 @@ impl Engine {
             sample_rate: in_sr,
             buffer_size: buffer.map(cpal::BufferSize::Fixed).unwrap_or_default(),
         };
-        let chain = VocalChain::new(sr as f32);
-        self.shared.chain_latency.store(chain.latency() as u32, Relaxed);
+        let voice = || Voice {
+            chain: VocalChain::new(sr as f32),
+            mono: Vec::with_capacity(16_384),
+            stereo: Vec::with_capacity(32_768),
+            resampler: (in_sr != sr).then(|| LinearResampler::new(in_sr as f64 / sr as f64)),
+        };
+        let first = voice();
+        self.shared.chain_latency.store(first.chain.latency() as u32, Relaxed);
         let state = InputState {
             shared: self.shared.clone(),
-            chain,
             vocal,
             frames,
             channels: supported.channels() as usize,
+            main,
+            routes,
             picker: super::channels::ChannelPicker::new(in_sr),
-            mono: Vec::with_capacity(16_384),
+            voices: [first, voice()],
             resampled: Vec::with_capacity(16_384),
-            stereo: Vec::with_capacity(32_768),
-            resampler: (in_sr != sr).then(|| LinearResampler::new(in_sr as f64 / sr as f64)),
-            duet: Duet {
-                chain: VocalChain::new(sr as f32),
-                mono: Vec::with_capacity(16_384),
-                stereo: Vec::with_capacity(32_768),
-                resampler: (in_sr != sr).then(|| LinearResampler::new(in_sr as f64 / sr as f64)),
-            },
-            lab_rx: self.lab_rx.clone(),
-            take_tx: self.take_tx.clone(),
-            garbage: self.buf_garbage_tx.clone(),
-            take: None,
-            play: None,
+            out: Vec::with_capacity(32_768),
+            ratio: sr as f64 / in_sr as f64,
+            lab: main.then(|| Lab {
+                rx: self.lab_rx.clone(),
+                take_tx: self.take_tx.clone(),
+                garbage: self.buf_garbage_tx.clone(),
+                take: None,
+                play: None,
+            }),
         };
         let shared = self.shared.clone();
+        let label = if main { "Microphone".to_string() } else { device_name(dev) };
         let err = move |e: cpal::Error| {
-            *shared.stream_error.lock().unwrap() = Some(format!("Microphone: {e}"));
+            *shared.stream_error.lock().unwrap() = Some(format!("{label}: {e}"));
         };
-        let stream = match supported.sample_format() {
+        match supported.sample_format() {
             SampleFormat::F32 => build_input::<f32>(dev, cfg, state, err),
             SampleFormat::I16 => build_input::<i16>(dev, cfg, state, err),
             SampleFormat::I32 => build_input::<i32>(dev, cfg, state, err),
             SampleFormat::U16 => build_input::<u16>(dev, cfg, state, err),
             f => Err(format!("Unsupported microphone sample format {f}")),
-        }?;
-        stream.play().map_err(|e| format!("Microphone: {e}"))?;
-        Ok((stream, supported.channels()))
+        }
+    }
+}
+
+/// An input device to open, and what it is used for.
+struct PendingInput {
+    dev: cpal::Device,
+    name: String,
+    cfg: cpal::SupportedStreamConfig,
+    main: bool,
+    routes: [Option<i32>; 2],
+}
+
+/// The format to open a mic with: at the output rate when offered (no
+/// resampling), with the device's usual channel count, so a SingStar adapter
+/// keeps both its mics.
+fn input_config(dev: &cpal::Device, sr: u32) -> Result<cpal::SupportedStreamConfig, String> {
+    let default = dev.default_input_config().map_err(|e| format!("Microphone: {e}"));
+    let want = default.as_ref().map(|c| c.channels()).unwrap_or(1);
+    let same_rate = dev.supported_input_configs().ok().and_then(|cfgs| {
+        let mut v: Vec<_> = cfgs.filter(|c| c.min_sample_rate() <= sr && c.max_sample_rate() >= sr).collect();
+        v.sort_by_key(|c| (c.channels() != want, c.sample_format() != SampleFormat::F32, c.channels()));
+        v.into_iter().next().map(|c| c.with_sample_rate(sr))
+    });
+    match same_rate {
+        Some(c) => Ok(c),
+        None => default,
     }
 }
 
@@ -610,11 +770,13 @@ struct OutputState {
     garbage: Sender<Arc<Track>>,
     track: Option<Arc<Track>>,
     pos: u64,
-    vocal: HeapCons<f32>,
-    jitter: super::jitter::Jitter,
+    /// Processed voices, one ring per input device; each device runs on its
+    /// own clock, so each gets its own jitter buffer.
+    vocals: Vec<(HeapCons<f32>, super::jitter::Jitter)>,
     recorder: Option<HeapProd<f32>>,
     mix: Vec<f32>,
     vocal_tmp: Vec<f32>,
+    vocal_one: Vec<f32>,
     rec_tmp: Vec<f32>,
     limiter: Limiter,
     drone: Drone,
@@ -717,14 +879,23 @@ impl OutputState {
 
         // Mic → speakers: different clocks and block sizes; the jitter
         // buffer keeps the backlog minimal without gaps or skips.
-        let got = self.vocal.pop_slice(self.jitter.space());
-        self.jitter.commit(got);
-        // Delay of the voice through the jitter buffer, for recording alignment.
-        let backlog = self.jitter.available().max(0.0) as usize;
         if self.vocal_tmp.len() < frames * 2 {
             self.vocal_tmp.resize(frames * 2, 0.0);
+            self.vocal_one.resize(frames * 2, 0.0);
         }
-        self.jitter.render(&mut self.vocal_tmp[..frames * 2], frames);
+        self.vocal_tmp[..frames * 2].fill(0.0);
+        // Delay of the (solo) voice through its jitter buffer, for recording alignment.
+        let mut backlog = None;
+        for (ring, jitter) in &mut self.vocals {
+            let got = ring.pop_slice(jitter.space());
+            jitter.commit(got);
+            backlog.get_or_insert(jitter.available().max(0.0) as usize);
+            jitter.render(&mut self.vocal_one[..frames * 2], frames);
+            for (o, &v) in self.vocal_tmp.iter_mut().zip(&self.vocal_one[..frames * 2]) {
+                *o += v;
+            }
+        }
+        let backlog = backlog.unwrap_or(0);
 
         let recording = self.recorder.is_some();
         // Line the recorded vocal up with what the singer heard.
@@ -881,38 +1052,27 @@ impl LinearResampler {
     }
 }
 
-/// The second voice in two-player mode: its own chain, so each singer gets
-/// their own pitch tracking, autotune and score.
-struct Duet {
+/// One singer's voice: their mic through their own vocal chain, so each
+/// singer gets their own pitch tracking, autotune and score.
+struct Voice {
     chain: VocalChain,
     mono: Vec<f32>,
     stereo: Vec<f32>,
     resampler: Option<LinearResampler>,
 }
 
-struct InputState {
-    shared: Arc<Shared>,
-    chain: VocalChain,
-    vocal: HeapProd<f32>,
-    frames: HeapProd<StampedFrame>,
-    channels: usize,
-    picker: super::channels::ChannelPicker,
-    mono: Vec<f32>,
-    resampled: Vec<f32>,
-    stereo: Vec<f32>,
-    resampler: Option<LinearResampler>,
-    /// Second player (SingStar red mic) in two-player mode.
-    duet: Duet,
-    lab_rx: Receiver<LabCmd>,
+/// Voice Lab state; only the solo mic has it.
+struct Lab {
+    rx: Receiver<LabCmd>,
     take_tx: Sender<Vec<f32>>,
     garbage: Sender<Arc<Vec<f32>>>,
     take: Option<Vec<f32>>,
     play: Option<(Arc<Vec<f32>>, usize, bool)>,
 }
 
-impl InputState {
-    fn lab_commands(&mut self) {
-        while let Ok(cmd) = self.lab_rx.try_recv() {
+impl Lab {
+    fn commands(&mut self) {
+        while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
                 LabCmd::Record(buf) => self.take = Some(buf),
                 LabCmd::StopRecord => {
@@ -933,26 +1093,16 @@ impl InputState {
         }
     }
 
-    fn consume(&mut self, duet: bool) {
-        self.lab_commands();
-        if let Some(rs) = &mut self.resampler {
-            rs.process(&self.mono, &mut self.resampled);
-            std::mem::swap(&mut self.mono, &mut self.resampled);
-        }
-        let peak = self.mono.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
-        let prev = self.shared.mic_peak.get();
-        self.shared.mic_peak.set(peak.max(prev * 0.9));
-
-        // Voice Lab: capture the raw mic (within the pre-allocated capacity).
+    /// Capture the raw mic into the take, or replace the mic with the take.
+    fn process(&mut self, mono: &mut [f32], shared: &Shared) {
         if let Some(take) = &mut self.take {
             let room = take.capacity() - take.len();
-            take.extend_from_slice(&self.mono[..self.mono.len().min(room)]);
-            self.shared.lab_pos.store(take.len() as u64, Relaxed);
+            take.extend_from_slice(&mono[..mono.len().min(room)]);
+            shared.lab_pos.store(take.len() as u64, Relaxed);
         }
-        // Voice Lab: replace the mic with the recorded take.
         let mut finished = false;
         if let Some((buf, pos, looped)) = &mut self.play {
-            for s in self.mono.iter_mut() {
+            for s in mono.iter_mut() {
                 if *pos >= buf.len() {
                     if *looped && !buf.is_empty() {
                         *pos = 0;
@@ -965,42 +1115,112 @@ impl InputState {
                 *s = buf[*pos];
                 *pos += 1;
             }
-            self.shared.lab_pos.store(*pos as u64, Relaxed);
+            shared.lab_pos.store(*pos as u64, Relaxed);
         }
         if finished {
             if let Some((old, _, _)) = self.play.take() {
                 let _ = self.garbage.try_send(old);
             }
-            self.shared.lab_state.store(LAB_IDLE, Relaxed);
+            shared.lab_state.store(LAB_IDLE, Relaxed);
         }
+    }
+}
 
-        let pos = self.shared.position.load(Relaxed);
-        let frames = &mut self.frames;
-        self.chain.process(&self.mono, &mut self.stereo, &self.shared.params, |frame| {
-            let _ = frames.try_push(StampedFrame { frame, pos, ch: 0 });
-        });
-        if duet {
-            let d = &mut self.duet;
-            if let Some(rs) = &mut d.resampler {
-                rs.process(&d.mono, &mut self.resampled);
-                std::mem::swap(&mut d.mono, &mut self.resampled);
+struct InputState {
+    shared: Arc<Shared>,
+    vocal: HeapProd<f32>,
+    frames: HeapProd<StampedFrame>,
+    channels: usize,
+    /// The solo mic: channel picker, Voice Lab and input latency.
+    main: bool,
+    /// Two-player mode: the channel of this device each team sings on.
+    routes: [Option<i32>; 2],
+    picker: super::channels::ChannelPicker,
+    /// Blue (or the solo singer), red.
+    voices: [Voice; 2],
+    resampled: Vec<f32>,
+    out: Vec<f32>,
+    /// Output frames per input frame.
+    ratio: f64,
+    lab: Option<Lab>,
+}
+
+impl InputState {
+    /// Split a block of the device into the voices it feeds. Returns whether
+    /// two-player mode is on.
+    fn route<T: Copy>(&mut self, data: &[T], to_f32: impl Fn(T) -> f32 + Copy) -> bool {
+        let duet = self.shared.params.duet.get() > 0.5;
+        for (p, v) in self.voices.iter_mut().enumerate() {
+            match self.routes[p] {
+                Some(c) if duet => super::channels::ChannelPicker::extract(data, self.channels, c, &mut v.mono, to_f32),
+                // One singer: however many channels the solo mic has, one
+                // voice (SingStar: whichever mic is sung into); see `channels.rs`.
+                _ if !duet && p == 0 && self.main => {
+                    let mode = self.shared.params.mic_channel.get().round().max(0.0) as u32;
+                    self.picker.process(data, self.channels, mode, &mut v.mono, to_f32);
+                    self.shared.mic_channel.store(self.picker.active() as u32, Relaxed);
+                }
+                _ => v.mono.clear(),
             }
-            let peak = d.mono.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
-            self.shared.mic_peak.set(self.shared.mic_peak.get().max(peak));
-            d.chain.process(&d.mono, &mut d.stereo, &self.shared.params, |frame| {
-                let _ = frames.try_push(StampedFrame { frame, pos, ch: 1 });
+        }
+        duet
+    }
+
+    fn consume(&mut self, duet: bool, in_frames: usize) {
+        if let Some(lab) = &mut self.lab {
+            lab.commands();
+        }
+        let shared = &*self.shared;
+        let pos = shared.position.load(Relaxed);
+        self.out.clear();
+        let mut peak = 0.0f32;
+        let mut any = false;
+        for (p, v) in self.voices.iter_mut().enumerate() {
+            if v.mono.is_empty() {
+                continue;
+            }
+            if let Some(rs) = &mut v.resampler {
+                rs.process(&v.mono, &mut self.resampled);
+                std::mem::swap(&mut v.mono, &mut self.resampled);
+            }
+            peak = v.mono.iter().fold(peak, |a, &x| a.max(x.abs()));
+            // The Voice Lab works on the solo voice.
+            let lab = if !duet && p == 0 { self.lab.as_mut() } else { None };
+            let lab_playing = match lab {
+                Some(lab) => {
+                    lab.process(&mut v.mono, shared);
+                    lab.play.is_some()
+                }
+                None => false,
+            };
+            let frames = &mut self.frames;
+            v.chain.process(&v.mono, &mut v.stereo, &shared.params, |frame| {
+                let _ = frames.try_push(StampedFrame { frame, pos, ch: p as u8 });
             });
-            for (o, &b) in self.stereo.iter_mut().zip(&d.stereo) {
-                *o += b;
+            if lab_playing && shared.lab_bypass.load(Relaxed) {
+                for (o, &x) in v.stereo.chunks_exact_mut(2).zip(&v.mono) {
+                    o[0] = x * 0.707;
+                    o[1] = x * 0.707;
+                }
             }
-        }
-        if self.play.is_some() && self.shared.lab_bypass.load(Relaxed) {
-            for (o, &x) in self.stereo.chunks_exact_mut(2).zip(&self.mono) {
-                o[0] = x * 0.707;
-                o[1] = x * 0.707;
+            if self.out.len() < v.stereo.len() {
+                self.out.resize(v.stereo.len(), 0.0);
             }
+            for (o, &x) in self.out.iter_mut().zip(&v.stereo) {
+                *o += x;
+            }
+            any = true;
         }
-        self.vocal.push_slice(&self.stereo);
+        if any {
+            let prev = shared.mic_peak.get();
+            shared.mic_peak.set(peak.max(prev * 0.9));
+        } else {
+            // Not in use right now: keep the clock flowing with silence so
+            // the output's jitter buffer stays settled.
+            let n = ((in_frames as f64 * self.ratio).round() as usize * 2).min(self.out.capacity());
+            self.out.resize(n, 0.0);
+        }
+        self.vocal.push_slice(&self.out);
     }
 }
 
@@ -1018,20 +1238,13 @@ where
     dev.build_input_stream::<T, _, _>(
         cfg,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
-            let ts = info.timestamp();
-            shared.in_latency.set(ts.callback.duration_since(ts.capture).as_secs_f32());
-            // One voice from however many channels the mic has (SingStar:
-            // left = blue, right = red); see `channels.rs`.
-            let duet = state.shared.params.duet.get() > 0.5;
-            if duet {
-                // Two players: blue (left) and red (right) each keep their own voice.
-                super::channels::ChannelPicker::split(data, state.channels, &mut state.mono, &mut state.duet.mono, |x| x.to_sample::<f32>());
-            } else {
-                let mode = state.shared.params.mic_channel.get().round().max(0.0) as u32;
-                state.picker.process(data, state.channels, mode, &mut state.mono, |x| x.to_sample::<f32>());
-                shared.mic_channel.store(state.picker.active() as u32, Relaxed);
+            if state.main {
+                let ts = info.timestamp();
+                shared.in_latency.set(ts.callback.duration_since(ts.capture).as_secs_f32());
             }
-            state.consume(duet);
+            let duet = state.route(data, |x: T| x.to_sample::<f32>());
+            let frames = data.len() / state.channels.max(1);
+            state.consume(duet, frames);
         },
         err,
         None,

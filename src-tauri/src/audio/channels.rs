@@ -37,15 +37,17 @@ impl ChannelPicker {
         }
     }
 
-    /// Two-player mode: first channel into `a`, second into `b` (silence
-    /// for a mono mic).
-    pub fn split<T: Copy>(data: &[T], ch: usize, a: &mut Vec<f32>, b: &mut Vec<f32>, to_f32: impl Fn(T) -> f32) {
+    /// Two-player mode: one team's mic out of a device. `channel` picks one
+    /// channel (SingStar: 0 = blue, 1 = red); a negative one averages them all.
+    pub fn extract<T: Copy>(data: &[T], ch: usize, channel: i32, out: &mut Vec<f32>, to_f32: impl Fn(T) -> f32) {
         let ch = ch.max(1);
-        a.clear();
-        b.clear();
-        for frame in data.chunks(ch) {
-            a.push(to_f32(frame[0]));
-            b.push(if ch > 1 { to_f32(frame[1]) } else { 0.0 });
+        out.clear();
+        if channel < 0 {
+            let k = 1.0 / ch as f32;
+            out.extend(data.chunks(ch).map(|f| f.iter().map(|&x| to_f32(x)).sum::<f32>() * k));
+        } else {
+            let c = (channel as usize).min(ch - 1);
+            out.extend(data.chunks(ch).map(|f| to_f32(f[c])));
         }
     }
 
@@ -132,6 +134,21 @@ mod tests {
         // Blue takes over for real.
         p.process(&stereo(0.3, 0.03, 48_000), 2, AUTO, &mut mono, |x| x);
         assert_eq!(p.active(), 0);
+    }
+
+    #[test]
+    fn extract_one_team_mic() {
+        let data = [0.1f32, 0.5, 0.2, 0.6];
+        let mut out = Vec::new();
+        ChannelPicker::extract(&data, 2, 0, &mut out, |x| x);
+        assert_eq!(out, vec![0.1, 0.2]);
+        ChannelPicker::extract(&data, 2, 1, &mut out, |x| x);
+        assert_eq!(out, vec![0.5, 0.6]);
+        ChannelPicker::extract(&data, 2, -1, &mut out, |x| x);
+        assert!((out[0] - 0.3).abs() < 1e-6 && (out[1] - 0.4).abs() < 1e-6);
+        // Out-of-range channel on a mono device: its only channel.
+        ChannelPicker::extract(&data[..2], 1, 1, &mut out, |x| x);
+        assert_eq!(out, vec![0.1, 0.5]);
     }
 
     #[test]

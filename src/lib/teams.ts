@@ -10,7 +10,7 @@
  * cycle starts with a fresh order. A battle never opens with All Along.
  */
 import { create } from "zustand";
-import type { SongMeta } from "./api";
+import type { AudioStatus, SongMeta } from "./api";
 import { lyricsKnown, openSong } from "./loader";
 import { playerScore } from "./melody";
 import { useStore } from "./store";
@@ -51,6 +51,23 @@ interface Saved {
   sung: Record<Team, string[]>;
   /** Songs already sung in this competition (cleared by Reset points). */
   songsPlayed: string[];
+}
+
+/**
+ * Why the team mics (Audio setup → Team battle) can't give each team its own
+ * voice and score; null when they can.
+ */
+export function teamMicProblem(audio: AudioStatus | null): string | null {
+  const [blue, red] = audio?.players ?? [];
+  if (!blue || !red) return null;
+  if (blue.error || red.error) {
+    const why = [blue.error && `blue team mic: ${blue.error}`, red.error && `red team mic: ${red.error}`].filter(Boolean).join("; ");
+    return `No separate mic for each team (${why}). Pick one for each team in Audio setup.`;
+  }
+  if (blue.device === red.device && (blue.channel === red.channel || blue.channel < 0 || red.channel < 0)) {
+    return "Both teams are on the same mic, so they will get the same score. Pick a mic for each team in Audio setup.";
+  }
+  return null;
 }
 
 /** Everyone in both teams has had a turn since the last All Along. */
@@ -205,9 +222,8 @@ export const useTeams = create<TeamsStore>((set, get) => {
       // Leave the previous score card first, or it would score this new round at once.
       useStore.setState({ ended: false });
       set({ game });
-      if (app.audio && !app.audio.inputError && app.audio.inputChannels < 2) {
-        app.toast("This microphone has one channel: both singers will get the same score. Use the SingStar adapter for a real duel.", "error");
-      }
+      const problem = teamMicProblem(app.audio);
+      if (problem) app.toast(problem, "error");
       // Each mic gets its own voice and score.
       app.setParam("duet", 1);
       void openSong(song);

@@ -145,9 +145,10 @@ Open Karaoke works with the **PlayStation SingStar USB microphones** (the adapte
 
 - **One singer, two mics.** By default (**Mic channel → Auto**) the app follows whichever mic is being sung into. It only switches when the other mic is clearly louder (6 dB) for a moment, with a short crossfade, so breaths and speaker bleed don't flip it, and the idle mic doesn't add its room noise to your voice. You can also lock it to the blue mic or the red mic, or mix both. Audio setup shows which mic it is hearing right now. This works for any multi-channel microphone, not only SingStar.
 - **Two singers, two voices.** In a team battle (two-player mode) each mic gets **its own vocal chain**: its own pitch tracking, autotune, effects and score. The pitch graph draws one line per singer in their team colour, and each singer fills their own half of the melody bars.
+- **Any mic for any team.** Under **Audio setup → Team battle**, pick each team's mic from a list. Every input device is listed, and the SingStar adapter shows up as two entries, its blue mic and its red mic. Two separate USB mics work too: each device runs on its own clock with its own jitter buffer. Left on *Automatic*, the blue and red mics of the SingStar adapter go to the blue and red teams.
 - **Crackle-free on cheap USB mics.** The mic and the speakers run on different clocks and block sizes, and adapters like SingStar's drift a few hundred ppm off nominal. A drift-compensating jitter buffer keeps the smallest safe backlog and absorbs the drift by reading imperceptibly faster or slower (Hermite interpolation) instead of dropping samples, and recordings stay aligned.
 
-A single-channel microphone works too, but both singers then share one voice and one score: you'll get a warning when launching a battle.
+If both teams end up on the same mic (for example a single one-channel microphone), both singers share one voice and one score: the Teams page and the start of a battle warn you.
 
 ### 🆚 Team battle
 Click **Teams** on the main page for a party game: **blue team vs red team**.

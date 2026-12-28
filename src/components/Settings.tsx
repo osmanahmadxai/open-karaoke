@@ -1,7 +1,7 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useEffect, useState } from "react";
-import { api, errorText, type DeviceList } from "../lib/api";
-import { syncAllParams, useStore } from "../lib/store";
+import { useEffect, useState, type ReactNode } from "react";
+import { api, errorText, type DeviceList, type MicRef, type PlayerMic } from "../lib/api";
+import { syncAllParams, useStore, type AudioPrefs } from "../lib/store";
 import { Select } from "./Controls";
 
 const BUFFERS = [
@@ -15,7 +15,8 @@ const BUFFERS = [
 export async function openAudio() {
   const { audioPrefs, toast } = useStore.getState();
   try {
-    const status = await api.audioOpen(audioPrefs.input, audioPrefs.output, audioPrefs.buffer);
+    const team = audioPrefs.teamMics;
+    const status = await api.audioOpen(audioPrefs.input, audioPrefs.output, audioPrefs.buffer, [team?.blue ?? null, team?.red ?? null]);
     useStore.setState({ audio: status });
     syncAllParams();
     if (status.inputError) toast(`Microphone unavailable: ${status.inputError}`, "error");
@@ -33,6 +34,39 @@ export const isSingStar = (name: string | null | undefined) => !!name && /usbmic
 export function channelName(ch: number, input: string | null | undefined) {
   if (isSingStar(input)) return ch === 0 ? "Blue mic" : ch === 1 ? "Red mic" : `Channel ${ch + 1}`;
   return ch === 0 ? "Left" : ch === 1 ? "Right" : `Channel ${ch + 1}`;
+}
+
+/** Display name of a team mic: the device, and the channel when it has several. */
+export function micLabel(device: string, channel: number, channels = 2) {
+  if (channel < 0) return channels >= 2 ? `${device} (all channels)` : device;
+  if (isSingStar(device)) return `${channelName(channel, device)} (${channel === 0 ? "left" : channel === 1 ? "right" : "SingStar"}) · ${device}`;
+  return `${device} · ${channelName(channel, device)}`;
+}
+
+/** Every mic a team can sing on: each device, and each channel of multi-channel ones. */
+function micChoices(devices: DeviceList | null): MicRef[] {
+  const list: MicRef[] = [];
+  devices?.inputs.forEach((device, i) => {
+    const ch = Math.min(devices.inputChannels?.[i] ?? 1, 8);
+    if (ch < 2) return void list.push({ device, channel: -1 });
+    // SingStar: one entry per mic, never mixed (that would merge both teams).
+    if (!isSingStar(device)) list.push({ device, channel: -1 });
+    for (let c = 0; c < ch; c++) list.push({ device, channel: c });
+  });
+  return list;
+}
+
+const micKey = (m: MicRef | null | undefined) => (m ? `${m.channel}|${m.device}` : "");
+const sameMic = (a: PlayerMic, b: PlayerMic) => !!a.device && a.device === b.device && (a.channel === b.channel || a.channel < 0 || b.channel < 0);
+
+function Section({ title, hint, children }: { title: string; hint?: string; children: ReactNode }) {
+  return (
+    <section className="settings-section">
+      <h4>{title}</h4>
+      {hint && <p className="section-hint">{hint}</p>}
+      {children}
+    </section>
+  );
 }
 
 function MicChannel({ input, channels }: { input: string | null; channels: number }) {
@@ -61,6 +95,62 @@ function MicChannel({ input, channels }: { input: string | null; channels: numbe
             Now hearing: <b>{channelName(active, input)}</b>.
           </>
         )}
+      </p>
+    </>
+  );
+}
+
+const TEAM_LABEL = { blue: "Blue team", red: "Red team" } as const;
+
+/** Which mic each team sings on in a team battle. */
+function TeamMics({ devices, apply }: { devices: DeviceList | null; apply: (p: Partial<AudioPrefs>) => void }) {
+  const prefs = useStore((s) => s.audioPrefs);
+  const audio = useStore((s) => s.audio);
+  const team = prefs.teamMics ?? { blue: null, red: null };
+  const choices = micChoices(devices);
+  const channelsOf = (device: string) => devices?.inputChannels?.[devices.inputs.indexOf(device)] ?? 1;
+
+  const row = (t: "blue" | "red", p: number) => {
+    const chosen = team[t];
+    const status = audio?.players?.[p];
+    const resolved = status?.device ? micLabel(status.device, status.channel, channelsOf(status.device)) : null;
+    const options = [
+      { label: `Automatic${status?.auto && resolved ? `: ${resolved}` : ""}`, value: "" },
+      ...choices.map((m) => ({ label: micLabel(m.device, m.channel, channelsOf(m.device)), value: micKey(m) })),
+    ];
+    // Keep a saved mic visible while it is unplugged.
+    if (chosen && !choices.some((m) => micKey(m) === micKey(chosen))) {
+      options.push({ label: `${micLabel(chosen.device, chosen.channel)} (not connected)`, value: micKey(chosen) });
+    }
+    return (
+      <div className="team-mic" key={t}>
+        <label>
+          <span className={`team-dot ${t}`} /> {TEAM_LABEL[t]}
+        </label>
+        <Select
+          value={micKey(chosen)}
+          options={options}
+          onChange={(v) => {
+            // "" = automatic.
+            const m = [...choices, ...(chosen ? [chosen] : [])].find((c) => micKey(c) === v) ?? null;
+            apply({ teamMics: { ...team, [t]: m } });
+          }}
+        />
+        {status?.error && <p className="help err">{status.error}</p>}
+      </div>
+    );
+  };
+
+  const [blue, red] = audio?.players ?? [];
+  const shared = blue && red && !blue.error && !red.error && sameMic(blue, red);
+  return (
+    <>
+      {row("blue", 0)}
+      {row("red", 1)}
+      {shared && <p className="help warn">Both teams are on the same mic: they will get the same score.</p>}
+      <p className="help">
+        Automatic: with the SingStar adapter as the microphone above, the blue team gets its blue mic and the red team its red mic. Otherwise
+        the blue team uses that microphone, and you pick the red team's. Two separate USB mics work too: pick one for each team.
       </p>
     </>
   );
@@ -95,7 +185,7 @@ function UsdbAccount() {
 
   return (
     <>
-      <label>UltraStar song files (USDB)</label>
+      <label>USDB account</label>
       {account === undefined ? null : account ? (
         <div className="usdb-row">
           <span>
@@ -153,8 +243,8 @@ export function Settings() {
 
   if (!open) return null;
 
-  const apply = async (p: Partial<typeof prefs>) => {
-    set({ audioPrefs: { ...prefs, ...p } });
+  const apply = async (p: Partial<AudioPrefs>) => {
+    set({ audioPrefs: { ...useStore.getState().audioPrefs, ...p } });
     setBusy(true);
     await openAudio();
     setBusy(false);
@@ -167,36 +257,49 @@ export function Settings() {
 
   return (
     <div className="modal-bg" onMouseDown={(e) => e.target === e.currentTarget && set({ settingsOpen: false })}>
-      <div className="modal">
+      <div className="modal settings">
         <h3>Audio setup</h3>
         <div className="sub">Headphones give the best experience: no feedback, and you hear the autotune exactly as recorded.</div>
 
-        <label>Microphone</label>
-        <Select value={prefs.input ?? ""} options={opt(devices?.inputs, devices?.defaultInput)} onChange={(v) => apply({ input: v || null })} />
+        <Section title="Microphone" hint="For singing solo and in the Voice Lab.">
+          <label>Device</label>
+          <Select value={prefs.input ?? ""} options={opt(devices?.inputs, devices?.defaultInput)} onChange={(v) => apply({ input: v || null })} />
+          {audio && !audio.inputError && audio.inputChannels >= 2 && <MicChannel input={audio.input} channels={audio.inputChannels} />}
+        </Section>
 
-        {audio && !audio.inputError && audio.inputChannels >= 2 && <MicChannel input={audio.input} channels={audio.inputChannels} />}
+        <Section title="Team battle" hint="The mic each team sings on. Each one gets its own voice, autotune and score.">
+          <TeamMics devices={devices} apply={apply} />
+        </Section>
 
-        <label>Output</label>
-        <Select value={prefs.output ?? ""} options={opt(devices?.outputs, devices?.defaultOutput)} onChange={(v) => apply({ output: v || null })} />
-
-        <label>Buffer size</label>
-        <Select value={prefs.buffer ?? 256} options={BUFFERS} onChange={(v) => apply({ buffer: v })} />
-        <p className="help">Smaller buffers reduce the delay between singing and hearing yourself. Raise it if you hear crackles.</p>
+        <Section title="Output">
+          <label>Device</label>
+          <Select value={prefs.output ?? ""} options={opt(devices?.outputs, devices?.defaultOutput)} onChange={(v) => apply({ output: v || null })} />
+          <label>Buffer size</label>
+          <Select value={prefs.buffer ?? 256} options={BUFFERS} onChange={(v) => apply({ buffer: v })} />
+          <p className="help">Smaller buffers reduce the delay between singing and hearing yourself. Raise it if you hear crackles.</p>
+        </Section>
 
         {audio && (
-          <div className="status-box">
-            <span>Output</span>
-            <b>{audio.output}</b>
-            <span>Microphone</span>
-            <b className={audio.inputError ? "err" : ""}>{audio.inputError ?? audio.input ?? "None"}</b>
-            <span>Sample rate</span>
-            <b>{(audio.sampleRate / 1000).toFixed(1)} kHz</b>
-            <span>Voice latency</span>
-            <b>≈ {Math.round(audio.latencyMs)} ms</b>
-          </div>
+          <Section title="Status">
+            <div className="status-box">
+              <span>Output</span>
+              <b>{audio.output}</b>
+              <span>Microphone</span>
+              <b className={audio.inputError ? "err" : ""}>{audio.inputError ?? audio.input ?? "None"}</b>
+              {(audio.players ?? []).map((m, i) => (
+                <TeamStatus key={i} team={i === 0 ? "blue" : "red"} mic={m} devices={devices} />
+              ))}
+              <span>Sample rate</span>
+              <b>{(audio.sampleRate / 1000).toFixed(1)} kHz</b>
+              <span>Voice latency</span>
+              <b>≈ {Math.round(audio.latencyMs)} ms</b>
+            </div>
+          </Section>
         )}
 
-        <UsdbAccount />
+        <Section title="Song files">
+          <UsdbAccount />
+        </Section>
 
         <div className="row" style={{ justifyContent: "flex-end", marginTop: 20 }}>
           <button className="btn" disabled={busy} onClick={() => apply({})}>
@@ -208,5 +311,15 @@ export function Settings() {
         </div>
       </div>
     </div>
+  );
+}
+
+function TeamStatus({ team, mic, devices }: { team: "blue" | "red"; mic: PlayerMic; devices: DeviceList | null }) {
+  const channels = mic.device ? (devices?.inputChannels?.[devices.inputs.indexOf(mic.device)] ?? 2) : 2;
+  return (
+    <>
+      <span>{TEAM_LABEL[team]}</span>
+      <b className={mic.error ? "err" : ""}>{mic.error ?? (mic.device ? micLabel(mic.device, mic.channel, channels) : "None")}</b>
+    </>
   );
 }

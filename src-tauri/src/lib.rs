@@ -5,7 +5,7 @@ mod usdb;
 mod youtube;
 
 use audio::analysis::{self, KeyEstimate};
-use audio::engine::{self, AudioStatus, Buf, DeviceChoice, DeviceList, Engine, Track};
+use audio::engine::{self, AudioStatus, Buf, DeviceChoice, DeviceList, Engine, MicRef, Track};
 use audio::separate::{Growing, GrowingWriter, Separator, MODEL, MODEL_RATE};
 use ringbuf::traits::Consumer;
 use serde::Serialize;
@@ -826,9 +826,12 @@ async fn audio_open(
     input: Option<String>,
     output: Option<String>,
     buffer: Option<u32>,
+    // Blue and red team mics (null = automatic).
+    players: Option<[Option<MicRef>; 2]>,
 ) -> Res<AudioStatus> {
     let engine = state.engine.clone();
-    let status = blocking(move || engine.open(DeviceChoice { input, output, buffer })).await??;
+    let players = players.unwrap_or_default();
+    let status = blocking(move || engine.open(DeviceChoice { input, output, buffer, players })).await??;
     // A new device may run at a different rate; rebuild the song if so.
     let reload = {
         let s = state.song.lock().unwrap();
@@ -1009,7 +1012,8 @@ fn spawn_ticker(app: AppHandle, engine: Arc<Engine>, generation: Arc<AtomicU32>)
                 last_pos = pos;
 
                 let mut pitch = Vec::new();
-                if let Some(cons) = engine.frames.lock().unwrap().as_mut() {
+                // One ring per open mic device (two team mics may be on two devices).
+                for cons in engine.frames.lock().unwrap().iter_mut() {
                     while let Some(f) = cons.try_pop() {
                         let fr = f.frame;
                         // The classic score follows the main singer; duets are scored per mic in the UI.
@@ -1032,6 +1036,9 @@ fn spawn_ticker(app: AppHandle, engine: Arc<Engine>, generation: Arc<AtomicU32>)
                         pitch.push((f.pos as f64 / sr, fr.input, fr.output, fr.target, fr.voiced as u8, f.ch));
                     }
                 }
+                // Devices were drained one after the other: back in time order
+                // (stable, so each singer's frames keep their order).
+                pitch.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let voiced_frames = (score.sung / 0.004).max(1.0) as f64;
                 score.accuracy = (acc_sum / voiced_frames * 100.0) as f32;
 

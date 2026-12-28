@@ -63,9 +63,26 @@ export interface SeparateProgress {
 
 export interface DeviceList {
   inputs: string[];
+  /** Channels each input delivers, in the order of `inputs` (SingStar: 2). */
+  inputChannels: number[];
   outputs: string[];
   defaultInput: string | null;
   defaultOutput: string | null;
+}
+
+/** A team's microphone: an input device and one of its channels (-1 = all, mixed). */
+export interface MicRef {
+  device: string;
+  channel: number;
+}
+
+/** The microphone a team ended up with. */
+export interface PlayerMic {
+  device: string | null;
+  channel: number;
+  /** Chosen automatically (no team mic set). */
+  auto: boolean;
+  error: string | null;
 }
 
 export interface AudioStatus {
@@ -75,6 +92,8 @@ export interface AudioStatus {
   inputError: string | null;
   /** Channels the microphone delivers (2 for the SingStar adapter). */
   inputChannels: number;
+  /** Team mics for team battles: blue, red. */
+  players: PlayerMic[];
   buffer: number | null;
   latencyMs: number;
 }
@@ -156,8 +175,8 @@ export const api = {
   seek: (seconds: number) => invoke<void>("transport_seek", { seconds }),
   setParams: (params: [string, number][]) => invoke<string[]>("set_params", { params }),
   audioDevices: () => invoke<DeviceList>("audio_devices"),
-  audioOpen: (input: string | null, output: string | null, buffer: number | null) =>
-    invoke<AudioStatus>("audio_open", { input, output, buffer }),
+  audioOpen: (input: string | null, output: string | null, buffer: number | null, players: [MicRef | null, MicRef | null]) =>
+    invoke<AudioStatus>("audio_open", { input, output, buffer, players }),
   audioStatus: () => invoke<AudioStatus>("audio_status"),
   recordStart: (name: string) => invoke<string>("record_start", { name }),
   recordStop: () => invoke<string | null>("record_stop"),
