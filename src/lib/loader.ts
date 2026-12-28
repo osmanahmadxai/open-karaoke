@@ -2,8 +2,10 @@ import { api, errorText, onSeparateDone, onSeparateError, onSeparateProgress, ty
 import { libraryEntry, saveToLibrary } from "./library";
 import { parseLrc } from "./lrc";
 import { mod12, SCALE_MAJOR, SCALE_MINOR } from "./music";
-import { rankOriginals, type Ranked } from "./sources";
-import { resetPitchTrail, useStore, type SongState } from "./store";
+import { download, searchOriginals } from "./prepare";
+import { type Ranked } from "./sources";
+import { resetPitchTrail, useStore, type LyricsState, type SongState } from "./store";
+import { loadUltrastar, rememberLrc, resetUltrastar } from "./ultrastar";
 
 let loadToken = 0;
 const isCurrent = (token: number) => token === loadToken;
@@ -22,14 +24,6 @@ function applySongKey(info: SongInfo) {
   });
 }
 
-async function settle<T>(p: Promise<T>): Promise<T | null> {
-  try {
-    return await p;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * How much audio must be separated before playback can start without ever
  * catching up with the separator. On fast machines that is the fixed head
@@ -42,11 +36,56 @@ export function startThreshold(p: SeparateProgress, duration: number): number {
   return Math.min(duration, needed);
 }
 
-/** Search for the original → download → AI separation. Lyrics load in parallel. */
+/** The current song's lyrics as fetched, until its library entry exists. */
+let fetchedLyrics: { songId: string; lyrics: Lyrics } | null = null;
+
+const hasText = (l: Lyrics | null | undefined) => !!l && !l.instrumental && !!(l.synced?.trim() || l.plain?.trim());
+
+/** Songs whose lyrics are known (saved earlier); others need checking first. */
+export function lyricsKnown(songId: string): boolean {
+  return hasText(libraryEntry(songId)?.lyrics);
+}
+
+/**
+ * Only songs with lyrics can be sung (and so join "Sung recently"). New
+ * songs are checked first: LRCLIB, then USDB when an account is set up.
+ * Resolves to the lyrics found, or null after telling the user why not.
+ */
+async function checkLyrics(meta: SongMeta): Promise<{ lyrics: Lyrics } | null> {
+  useStore.setState({ checkingSong: meta.id });
+  try {
+    const [lrc, ultra] = await Promise.all([
+      api.getLyrics(meta).catch(() => null),
+      api
+        .usdbAccount()
+        .then((a) => (a ? api.usdbFind(meta) : null))
+        .catch(() => null),
+    ]);
+    if (hasText(lrc) || ultra) return { lyrics: lrc ?? { synced: null, plain: null, instrumental: false } };
+    const why = lrc?.instrumental
+      ? "it's listed as an instrumental"
+      : lrc === null
+        ? "the lyrics service couldn't be reached. Check your connection and try again"
+        : "no lyrics were found for it";
+    st().toast(`“${meta.title}” can't be added: ${why}.`, "error");
+    return null;
+  } finally {
+    if (useStore.getState().checkingSong === meta.id) useStore.setState({ checkingSong: null });
+  }
+}
+
+/** Open a song for singing, after making sure it has lyrics. */
 export async function openSong(meta: SongMeta) {
+  if (lyricsKnown(meta.id)) return startSong(meta);
+  if (useStore.getState().checkingSong) return; // one check at a time
+  const ok = await checkLyrics(meta);
+  if (ok) return startSong(meta, ok.lyrics);
+}
+
+/** Search for the original → download → AI separation. Lyrics load in parallel. */
+async function startSong(meta: SongMeta, prefetched?: Lyrics) {
   const token = ++loadToken;
   resetPitchTrail();
-  await api.pause().catch(() => {});
   const initial: SongState = {
     meta,
     phase: "searching",
@@ -61,29 +100,45 @@ export async function openSong(meta: SongMeta) {
     userOffset: 0,
     keyAuto: true,
     busy: null,
+    ultrastar: null,
   };
-  useStore.setState({ song: initial, view: "stage", ended: false, pos: 0 });
+  resetUltrastar();
+  // Switch the screen first, in the same instant as whatever led here (e.g.
+  // a team round's score card), so no in-between screen flashes.
+  useStore.setState({ song: initial, view: "stage", ended: false, pos: 0, playing: false });
   st().pushHistory(meta);
+  // Then drop the previous song in the engine: pausing alone would leave it
+  // loaded and reporting "ended" until the new one is ready.
+  await api.songUnload().catch(() => {});
+  if (!isCurrent(token)) return;
 
   const saved = libraryEntry(meta.id);
   const showLyrics = (l: Lyrics) => {
     const lines = l.synced ? parseLrc(l.synced) : null;
-    st().patchSong({
-      lyrics: {
-        status: lines?.length || l.plain || l.instrumental ? "ready" : "missing",
-        lines: lines?.length ? lines : null,
-        plain: l.plain,
-        instrumental: l.instrumental,
-      },
-    });
+    const state: LyricsState = {
+      status: lines?.length || l.plain || l.instrumental ? "ready" : "missing",
+      lines: lines?.length ? lines : null,
+      plain: l.plain,
+      instrumental: l.instrumental,
+    };
+    // An UltraStar file (if any) takes over; LRCLIB stays as the fallback.
+    if (!st().song?.ultrastar?.enabled) st().patchSong({ lyrics: state });
+    rememberLrc(state);
   };
+  // Syllable-timed lyrics and exact notes from USDB, when an account is set up.
+  void loadUltrastar(meta, () => isCurrent(token));
   if (saved?.lyrics) {
     showLyrics(saved.lyrics);
+  } else if (prefetched) {
+    fetchedLyrics = { songId: meta.id, lyrics: prefetched };
+    showLyrics(prefetched);
+    saveToLibrary(meta.id, { lyrics: prefetched });
   } else {
     api
       .getLyrics(meta)
       .then((l) => {
         if (!isCurrent(token)) return;
+        fetchedLyrics = { songId: meta.id, lyrics: l };
         showLyrics(l);
         saveToLibrary(meta.id, { lyrics: l });
       })
@@ -106,14 +161,12 @@ export async function openSong(meta: SongMeta) {
     return;
   }
 
-  const q = `${meta.artist} ${meta.title.replace(/\s*[([].*?[)\]]/g, "")}`;
-  const [official, plain] = await Promise.all([settle(api.ytSearch(`${q} official audio`, 8)), settle(api.ytSearch(`${q} audio`, 6))]);
+  const originals = await searchOriginals(meta);
   if (!isCurrent(token)) return;
-  if (!official && !plain) {
+  if (!originals) {
     st().patchSong({ phase: "error", message: "Couldn't reach YouTube. Check your connection and try again." });
     return;
   }
-  const originals = rankOriginals([...(official ?? []), ...(plain ?? [])], meta);
   st().patchSong({ originals });
   saveToLibrary(meta.id, { originals: originals.slice(0, 6) });
   if (!originals.length) {
@@ -133,7 +186,7 @@ async function buildFrom(video: Video, token: number, cachedPath?: string) {
   if (!cachedPath) {
     st().patchSong({ phase: "downloading", message: "Downloading the original recording…", progress: 0 });
     try {
-      path = await api.ytDownload(video.id);
+      path = await download(video.id);
     } catch (e) {
       if (isCurrent(token)) st().patchSong({ phase: "error", message: errorText(e) });
       return;
@@ -155,7 +208,9 @@ async function buildFrom(video: Video, token: number, cachedPath?: string) {
     const songId = st().song?.meta.id;
     if (songId) {
       const originals = st().song?.originals ?? [];
-      saveToLibrary(songId, { sourceId: video.id, sourcePath: path, originals: originals.slice(0, 6) });
+      // The entry is created here: include the lyrics fetched before it existed.
+      const lyrics = fetchedLyrics?.songId === songId ? { lyrics: fetchedLyrics.lyrics } : {};
+      saveToLibrary(songId, { sourceId: video.id, sourcePath: path, originals: originals.slice(0, 6), ...lyrics });
     }
     applySongKey(info);
     // Cached songs come back complete; otherwise wait for the head start.
@@ -211,6 +266,9 @@ export async function switchSource(r: Ranked) {
   await api.pause().catch(() => {});
   resetPitchTrail();
   st().patchSong({ userOffset: 0, info: null });
+  // Another recording has its own timing: line the UltraStar file up again.
+  const u = st().song?.ultrastar;
+  if (u) st().patchSong({ ultrastar: { ...u, alignedBy: "none" } });
   await buildFrom(r.video, token);
 }
 

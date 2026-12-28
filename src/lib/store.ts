@@ -1,10 +1,12 @@
 import { create } from "zustand";
-import { api, type AudioStatus, type PitchPoint, type Score, type SeparateProgress, type SongInfo, type SongMeta, type Tick, type ToolStatus } from "./api";
+import { api, type AudioStatus, type Score, type SeparateProgress, type SongInfo, type SongMeta, type Tick, type ToolStatus } from "./api";
 import type { Line } from "./lrc";
+import { removeFromLibrary, restoreToLibrary } from "./library";
+import { resetMatch, scoreFrames } from "./melody";
 import { DEFAULT_PARAMS, type Params } from "./presets";
 import type { Ranked } from "./sources";
 
-export type View = "boot" | "setup" | "search" | "stage" | "lab";
+export type View = "boot" | "setup" | "search" | "stage" | "lab" | "teams";
 export type Phase = "searching" | "downloading" | "separating" | "ready" | "error";
 export type Tab = "tune" | "voice" | "mix" | "song";
 
@@ -33,6 +35,20 @@ export interface SongState {
   /** Autotune key follows the detected song key. */
   keyAuto: boolean;
   busy: string | null;
+  /** UltraStar file from USDB driving the lyrics and notes; null = none. */
+  ultrastar: UltraState | null;
+}
+
+export interface UltraState {
+  usdbId: number;
+  artist: string;
+  title: string;
+  /** Seconds added to the file's timing to line it up with this recording. */
+  offset: number;
+  /** How `offset` was found. */
+  alignedBy: "melody" | "lyrics" | "none";
+  /** false = the user prefers the LRCLIB lyrics and extracted melody. */
+  enabled: boolean;
 }
 
 export interface Toast {
@@ -52,7 +68,7 @@ const PERSIST_KEY = "openkaraoke.params.v1";
 const PREFS_KEY = "openkaraoke.audio.v1";
 const HISTORY_KEY = "openkaraoke.history.v1";
 // Per-song values that should not survive a restart.
-const TRANSIENT = new Set(["tune_key", "tune_scale", "drone"]);
+const TRANSIENT = new Set(["tune_key", "tune_scale", "drone", "duet"]);
 const MY_PRESETS_KEY = "openkaraoke.mypresets.v1";
 
 export interface MyPreset {
@@ -94,6 +110,8 @@ interface Store {
   buffering: boolean;
   ready: number;
   mic: number;
+  /** Mic channel being sung into (0 = left / SingStar blue). */
+  micChannel: number;
   out: number;
   score: Score;
   toasts: Toast[];
@@ -104,6 +122,12 @@ interface Store {
   /** Voice Lab transport, mirrored from ticks. */
   lab: { state: number; pos: number; len: number };
   myPresets: MyPreset[];
+  /** Song being separated in the background (main page), if any. */
+  preparing: { songId: string; fraction: number } | null;
+  /** A song being checked for lyrics before it can be opened. */
+  checkingSong: string | null;
+  /** Bumped whenever a song's stems land in the cache. */
+  stemsVersion: number;
 
   savePreset: (name: string, values: Params) => void;
   deletePreset: (name: string) => void;
@@ -114,6 +138,8 @@ interface Store {
   toast: (text: string, kind?: Toast["kind"], action?: Toast["action"]) => void;
   dismiss: (id: number) => void;
   pushHistory: (m: SongMeta) => void;
+  /** Remove a song from "Sung recently" (and its saved setup), with undo. */
+  removeHistory: (id: string) => void;
   set: (p: Partial<Store>) => void;
 }
 
@@ -142,6 +168,14 @@ function persist(params: Params) {
   }
 }
 
+function saveHistory(history: SongMeta[]) {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 let toastId = 0;
 
 export const useStore = create<Store>((set, get) => ({
@@ -160,15 +194,20 @@ export const useStore = create<Store>((set, get) => ({
   buffering: false,
   ready: 0,
   mic: 0,
+  micChannel: 0,
   out: 0,
   score: { accuracy: 0, sung: 0, points: 0, streak: 0 },
   toasts: [],
   tab: "tune",
-  sidebar: true,
+  // The Tune / Voice / Mix / Song panel starts collapsed; the panel button opens it.
+  sidebar: false,
   settingsOpen: false,
   lastRecording: null,
   lab: { state: 0, pos: 0, len: 0 },
   myPresets: loadList<MyPreset>(MY_PRESETS_KEY),
+  preparing: null,
+  checkingSong: null,
+  stemsVersion: 0,
 
   savePreset: (name, values) => {
     const myPresets = [...get().myPresets.filter((p) => p.name !== name), { name, values }];
@@ -207,13 +246,30 @@ export const useStore = create<Store>((set, get) => ({
   },
   dismiss: (id) => set({ toasts: get().toasts.filter((t) => t.id !== id) }),
   pushHistory: (m) => {
-    const history = [m, ...get().history.filter((h) => h.id !== m.id)].slice(0, 12);
+    // No limit: every song sung stays until removed with its bin button.
+    const history = [m, ...get().history.filter((h) => h.id !== m.id)];
     set({ history });
-    try {
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
-    } catch {
-      /* storage unavailable */
-    }
+    saveHistory(history);
+  },
+  removeHistory: (id) => {
+    const before = get().history;
+    const index = before.findIndex((h) => h.id === id);
+    if (index < 0) return;
+    const song = before[index];
+    const history = before.filter((h) => h.id !== id);
+    set({ history });
+    saveHistory(history);
+    const entry = removeFromLibrary(id);
+    get().toast(`Removed “${song.title}”`, "info", {
+      label: "Undo",
+      run: () => {
+        const now = get().history.filter((h) => h.id !== id);
+        now.splice(Math.min(index, now.length), 0, song);
+        set({ history: now });
+        saveHistory(now);
+        if (entry) restoreToLibrary(id, entry);
+      },
+    });
   },
   set: (p) => {
     set(p);
@@ -245,12 +301,16 @@ export function songTime(): number {
 
 // ---------------------------------------------------------------- pitch --
 
-/** Pitch history; element 0 is wall-clock seconds (performance.now). */
-export const pitchTrail: PitchPoint[] = [];
+/** [wall-clock s (performance.now), sung, tuned, target, voiced, song s, singer] */
+export type TrailPoint = [number, number, number, number, number, number, number];
+
+/** Pitch history, newest last. */
+export const pitchTrail: TrailPoint[] = [];
 const PITCH_HOP = 0.004;
 
 export function resetPitchTrail() {
   pitchTrail.length = 0;
+  resetMatch();
 }
 
 export function handleTick(t: Tick) {
@@ -261,24 +321,44 @@ export function handleTick(t: Tick) {
     // Re-stamp on a wall clock (one analysis hop ≈ 4 ms apart) so the graph
     // keeps scrolling while the song is paused.
     const wall = performance.now() / 1000;
-    const n = t.pitch.length;
-    t.pitch.forEach((p, k) => pitchTrail.push([wall - (n - 1 - k) * PITCH_HOP, p[1], p[2], p[3], p[4]]));
-    if (pitchTrail.length > 3000) pitchTrail.splice(0, pitchTrail.length - 3000);
+    // Each singer's frames are one hop apart; in duets the two are interleaved.
+    const count = [0, 0];
+    for (const p of t.pitch) count[p[5] === 1 ? 1 : 0]++;
+    const seen = [0, 0];
+    for (const p of t.pitch) {
+      const ch = p[5] === 1 ? 1 : 0;
+      pitchTrail.push([wall - (count[ch] - 1 - seen[ch]++) * PITCH_HOP, p[1], p[2], p[3], p[4], p[0], ch]);
+    }
+    // Room for two singers' worth of history.
+    if (pitchTrail.length > 6000) pitchTrail.splice(0, pitchTrail.length - 6000);
   }
+  scoreFrames(t.pitch, t.playing, t.pos);
   const s = useStore.getState();
   const patch: Partial<Store> = {};
-  if (Math.abs(s.pos - t.pos) > 0.05) patch.pos = t.pos;
+  // Until the new song is playable, the engine's playback state can still be
+  // the previous song's (a tick in flight): don't let it show its end screen.
+  const loading = !!s.song && s.song.phase !== "ready";
+  if (loading) {
+    if (s.ended) patch.ended = false;
+    if (s.playing) patch.playing = false;
+    if (s.pos !== 0) patch.pos = 0;
+  } else {
+    if (Math.abs(s.pos - t.pos) > 0.05) patch.pos = t.pos;
+    if (s.playing !== t.playing) patch.playing = t.playing;
+    if (s.ended !== t.ended) patch.ended = t.ended;
+  }
   if (s.duration !== t.duration) patch.duration = t.duration;
-  if (s.playing !== t.playing) patch.playing = t.playing;
-  if (s.ended !== t.ended) patch.ended = t.ended;
   if (s.recording !== t.recording) patch.recording = t.recording;
   if (s.buffering !== t.buffering) patch.buffering = t.buffering;
   if (Math.abs(s.ready - t.ready) > 0.5) patch.ready = t.ready;
   if (Math.abs(s.mic - t.mic) > 0.01) patch.mic = t.mic;
+  if (s.micChannel !== t.micChannel) patch.micChannel = t.micChannel;
   if (Math.abs(s.out - t.out) > 0.01) patch.out = t.out;
   if (s.score.points !== t.score.points || s.score.streak !== t.score.streak) patch.score = t.score;
   const [ls, lp, ll] = t.lab;
   if (s.lab.state !== ls || Math.abs(s.lab.pos - lp) > 0.05 || s.lab.len !== ll) patch.lab = { state: ls, pos: lp, len: ll };
   if (Object.keys(patch).length) useStore.setState(patch);
-  if (t.error) s.toast(t.error, "error");
+  // Windows flags an occasional capture discontinuity even on healthy USB
+  // mics; the jitter buffer rides through it, so it isn't worth an alarm.
+  if (t.error && !t.error.includes("underrun or overrun")) s.toast(t.error, "error");
 }

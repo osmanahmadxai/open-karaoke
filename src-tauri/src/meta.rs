@@ -134,7 +134,7 @@ pub fn clean_title(title: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn primary_artist(artist: &str) -> String {
+pub fn primary_artist(artist: &str) -> String {
     let lower = artist.to_lowercase();
     let mut cut = artist.len();
     for sep in [", ", " & ", " feat", " ft.", " x ", " and "] {

@@ -71,6 +71,8 @@ pub struct StampedFrame {
     pub frame: PitchFrame,
     /// Song position (frames) when the frame was analysed.
     pub pos: u64,
+    /// Which singer: 0 = main / blue mic, 1 = red mic in two-player mode.
+    pub ch: u8,
 }
 
 enum Cmd {
@@ -111,6 +113,8 @@ pub struct Shared {
     /// Playback caught up with the vocal separator and is waiting for audio.
     pub buffering: AtomicBool,
     pub input_ok: AtomicBool,
+    /// Channel the auto mic picker is following (0 = left / blue).
+    pub mic_channel: AtomicU32,
     pub stream_error: Mutex<Option<String>>,
     pub lab_state: AtomicU32,
     pub lab_pos: AtomicU64,
@@ -135,6 +139,8 @@ pub struct AudioStatus {
     pub output: String,
     pub input: Option<String>,
     pub input_error: Option<String>,
+    /// Channels the microphone delivers (2 for the SingStar adapter).
+    pub input_channels: u16,
     pub buffer: Option<u32>,
     pub latency_ms: f32,
 }
@@ -214,6 +220,7 @@ impl Engine {
             ended: AtomicBool::new(false),
             buffering: AtomicBool::new(false),
             input_ok: AtomicBool::new(false),
+            mic_channel: AtomicU32::new(0),
             stream_error: Mutex::new(None),
             lab_state: AtomicU32::new(LAB_IDLE),
             lab_pos: AtomicU64::new(0),
@@ -470,6 +477,7 @@ impl Engine {
             track: None,
             pos: self.shared.position.load(Relaxed),
             vocal: vocal_cons,
+            jitter: super::jitter::Jitter::new(sr),
             recorder: None,
             mix: Vec::with_capacity(16_384),
             vocal_tmp: vec![0.0; 16_384],
@@ -508,7 +516,10 @@ impl Engine {
             Some(dev) => {
                 status.input = Some(device_name(&dev));
                 match self.build_input(&dev, sr, buffer, vocal_prod, frame_prod) {
-                    Ok(s) => Some(s),
+                    Ok((s, ch)) => {
+                        status.input_channels = ch;
+                        Some(s)
+                    }
                     Err(e) => {
                         status.input_error = Some(e);
                         None
@@ -529,7 +540,7 @@ impl Engine {
         buffer: Option<u32>,
         vocal: HeapProd<f32>,
         frames: HeapProd<StampedFrame>,
-    ) -> Result<cpal::Stream, String> {
+    ) -> Result<(cpal::Stream, u16), String> {
         // Prefer a config at the output rate so no resampling is needed.
         let same_rate = dev.supported_input_configs().ok().and_then(|cfgs| {
             let mut v: Vec<_> = cfgs.filter(|c| c.min_sample_rate() <= sr && c.max_sample_rate() >= sr).collect();
@@ -558,10 +569,17 @@ impl Engine {
             vocal,
             frames,
             channels: supported.channels() as usize,
+            picker: super::channels::ChannelPicker::new(in_sr),
             mono: Vec::with_capacity(16_384),
             resampled: Vec::with_capacity(16_384),
             stereo: Vec::with_capacity(32_768),
             resampler: (in_sr != sr).then(|| LinearResampler::new(in_sr as f64 / sr as f64)),
+            duet: Duet {
+                chain: VocalChain::new(sr as f32),
+                mono: Vec::with_capacity(16_384),
+                stereo: Vec::with_capacity(32_768),
+                resampler: (in_sr != sr).then(|| LinearResampler::new(in_sr as f64 / sr as f64)),
+            },
             lab_rx: self.lab_rx.clone(),
             take_tx: self.take_tx.clone(),
             garbage: self.buf_garbage_tx.clone(),
@@ -580,7 +598,7 @@ impl Engine {
             f => Err(format!("Unsupported microphone sample format {f}")),
         }?;
         stream.play().map_err(|e| format!("Microphone: {e}"))?;
-        Ok(stream)
+        Ok((stream, supported.channels()))
     }
 }
 
@@ -593,6 +611,7 @@ struct OutputState {
     track: Option<Arc<Track>>,
     pos: u64,
     vocal: HeapCons<f32>,
+    jitter: super::jitter::Jitter,
     recorder: Option<HeapProd<f32>>,
     mix: Vec<f32>,
     vocal_tmp: Vec<f32>,
@@ -696,18 +715,16 @@ impl OutputState {
             self.drone.retune(p.tune_key.get().round() as i32, p.tune_scale.get().round() as usize);
         }
 
-        // Keep the mic → speaker path tight: input and output clocks drift,
-        // so drop backlog beyond what this callback needs plus a margin.
-        let backlog = self.vocal.occupied_len() / 2;
-        let keep = frames + 128;
-        if backlog > keep + 256 {
-            self.vocal.skip((backlog - keep) * 2);
-        }
+        // Mic → speakers: different clocks and block sizes; the jitter
+        // buffer keeps the backlog minimal without gaps or skips.
+        let got = self.vocal.pop_slice(self.jitter.space());
+        self.jitter.commit(got);
+        // Delay of the voice through the jitter buffer, for recording alignment.
+        let backlog = self.jitter.available().max(0.0) as usize;
         if self.vocal_tmp.len() < frames * 2 {
             self.vocal_tmp.resize(frames * 2, 0.0);
         }
-        let got = self.vocal.pop_slice(&mut self.vocal_tmp[..frames * 2]);
-        self.vocal_tmp[got..frames * 2].fill(0.0);
+        self.jitter.render(&mut self.vocal_tmp[..frames * 2], frames);
 
         let recording = self.recorder.is_some();
         // Line the recorded vocal up with what the singer heard.
@@ -718,7 +735,7 @@ impl OutputState {
             } else {
                 out_latency
                     + self.shared.in_latency.get()
-                    + (self.shared.chain_latency.load(Relaxed) as usize + backlog.min(keep)) as f32 / self.sr as f32
+                    + (self.shared.chain_latency.load(Relaxed) as usize + backlog) as f32 / self.sr as f32
             };
             (secs * self.sr as f32) as i64
         } else {
@@ -864,16 +881,28 @@ impl LinearResampler {
     }
 }
 
+/// The second voice in two-player mode: its own chain, so each singer gets
+/// their own pitch tracking, autotune and score.
+struct Duet {
+    chain: VocalChain,
+    mono: Vec<f32>,
+    stereo: Vec<f32>,
+    resampler: Option<LinearResampler>,
+}
+
 struct InputState {
     shared: Arc<Shared>,
     chain: VocalChain,
     vocal: HeapProd<f32>,
     frames: HeapProd<StampedFrame>,
     channels: usize,
+    picker: super::channels::ChannelPicker,
     mono: Vec<f32>,
     resampled: Vec<f32>,
     stereo: Vec<f32>,
     resampler: Option<LinearResampler>,
+    /// Second player (SingStar red mic) in two-player mode.
+    duet: Duet,
     lab_rx: Receiver<LabCmd>,
     take_tx: Sender<Vec<f32>>,
     garbage: Sender<Arc<Vec<f32>>>,
@@ -904,7 +933,7 @@ impl InputState {
         }
     }
 
-    fn consume(&mut self) {
+    fn consume(&mut self, duet: bool) {
         self.lab_commands();
         if let Some(rs) = &mut self.resampler {
             rs.process(&self.mono, &mut self.resampled);
@@ -948,8 +977,23 @@ impl InputState {
         let pos = self.shared.position.load(Relaxed);
         let frames = &mut self.frames;
         self.chain.process(&self.mono, &mut self.stereo, &self.shared.params, |frame| {
-            let _ = frames.try_push(StampedFrame { frame, pos });
+            let _ = frames.try_push(StampedFrame { frame, pos, ch: 0 });
         });
+        if duet {
+            let d = &mut self.duet;
+            if let Some(rs) = &mut d.resampler {
+                rs.process(&d.mono, &mut self.resampled);
+                std::mem::swap(&mut d.mono, &mut self.resampled);
+            }
+            let peak = d.mono.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+            self.shared.mic_peak.set(self.shared.mic_peak.get().max(peak));
+            d.chain.process(&d.mono, &mut d.stereo, &self.shared.params, |frame| {
+                let _ = frames.try_push(StampedFrame { frame, pos, ch: 1 });
+            });
+            for (o, &b) in self.stereo.iter_mut().zip(&d.stereo) {
+                *o += b;
+            }
+        }
         if self.play.is_some() && self.shared.lab_bypass.load(Relaxed) {
             for (o, &x) in self.stereo.chunks_exact_mut(2).zip(&self.mono) {
                 o[0] = x * 0.707;
@@ -976,15 +1020,18 @@ where
         move |data: &[T], info: &cpal::InputCallbackInfo| {
             let ts = info.timestamp();
             shared.in_latency.set(ts.callback.duration_since(ts.capture).as_secs_f32());
-            let ch = state.channels.max(1);
-            state.mono.clear();
-            // Sum rather than average: a mic on one channel of a stereo
-            // interface would otherwise lose 6 dB.
-            for frame in data.chunks(ch) {
-                let s: f32 = frame.iter().map(|&x| x.to_sample::<f32>()).sum();
-                state.mono.push(s.clamp(-1.0, 1.0));
+            // One voice from however many channels the mic has (SingStar:
+            // left = blue, right = red); see `channels.rs`.
+            let duet = state.shared.params.duet.get() > 0.5;
+            if duet {
+                // Two players: blue (left) and red (right) each keep their own voice.
+                super::channels::ChannelPicker::split(data, state.channels, &mut state.mono, &mut state.duet.mono, |x| x.to_sample::<f32>());
+            } else {
+                let mode = state.shared.params.mic_channel.get().round().max(0.0) as u32;
+                state.picker.process(data, state.channels, mode, &mut state.mono, |x| x.to_sample::<f32>());
+                shared.mic_channel.store(state.picker.active() as u32, Relaxed);
             }
-            state.consume();
+            state.consume(duet);
         },
         err,
         None,

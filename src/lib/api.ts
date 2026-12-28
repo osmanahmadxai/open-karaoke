@@ -73,8 +73,30 @@ export interface AudioStatus {
   output: string;
   input: string | null;
   inputError: string | null;
+  /** Channels the microphone delivers (2 for the SingStar adapter). */
+  inputChannels: number;
   buffer: number | null;
   latencyMs: number;
+}
+
+/** An UltraStar song file from USDB. */
+export interface UsdbSong {
+  id: number;
+  artist: string;
+  title: string;
+  txt: string;
+}
+
+/** A note of the original melody, in track seconds. */
+export interface RefNote {
+  start: number;
+  end: number;
+  midi: number;
+}
+
+export interface RefUpdate {
+  notes: RefNote[];
+  complete: boolean;
 }
 
 export interface Score {
@@ -84,8 +106,8 @@ export interface Score {
   streak: number;
 }
 
-/** [song seconds, sung MIDI, corrected MIDI, target note, voiced 0/1] */
-export type PitchPoint = [number, number, number, number, number];
+/** [song seconds, sung MIDI, corrected MIDI, target note, voiced 0/1, singer (0 main/blue, 1 red)] */
+export type PitchPoint = [number, number, number, number, number, number];
 
 export interface Tick {
   pos: number;
@@ -94,6 +116,8 @@ export interface Tick {
   ended: boolean;
   recording: boolean;
   mic: number;
+  /** Mic channel being sung into (0 = left / SingStar blue). */
+  micChannel: number;
   out: number;
   pitch: PitchPoint[];
   score: Score;
@@ -112,10 +136,18 @@ export const api = {
   searchSongs: (query: string) => invoke<SongMeta[]>("search_songs", { query }),
   getLyrics: (m: SongMeta) =>
     invoke<Lyrics>("get_lyrics", { artist: m.artist, title: m.title, album: m.album, duration: m.duration }),
+  usdbAccount: () => invoke<string | null>("usdb_account"),
+  usdbSignIn: (user: string, pass: string) => invoke<string>("usdb_sign_in", { user, pass }),
+  usdbSignOut: () => invoke<void>("usdb_sign_out"),
+  usdbFind: (m: SongMeta, refresh = false) => invoke<UsdbSong | null>("usdb_find", { artist: m.artist, title: m.title, refresh }),
   ytSearch: (query: string, limit = 10) => invoke<Video[]>("yt_search", { query, limit }),
   ytDownload: (id: string) => invoke<string>("yt_download", { id }),
   songSeparate: (path: string, id: string, job: number) => invoke<SongInfo>("song_separate", { path, id, job }),
   stemsCached: (ids: string[]) => invoke<string[]>("stems_cached", { ids }),
+  /** Separate into the cache only. false = already cached; rejects with "busy". */
+  stemsPrepare: (path: string, id: string) => invoke<boolean>("stems_prepare", { path, id }),
+  backgroundPause: (paused: boolean) => invoke<void>("background_pause", { paused }),
+  referenceNotes: () => invoke<RefUpdate>("reference_notes"),
   songVocalRemoval: (path: string) => invoke<SongInfo>("song_vocal_removal", { path }),
   songTransform: (semitones: number, tempo: number) => invoke<SongInfo>("song_transform", { semitones, tempo }),
   songUnload: () => invoke<void>("song_unload"),
@@ -156,6 +188,24 @@ export function onSeparateDone(cb: (e: { job: number; info: SongInfo }) => void)
 
 export function onSeparateError(cb: (e: { job: number; message: string }) => void) {
   return listen<{ job: number; message: string }>("separate://error", (e) => cb(e.payload));
+}
+
+/** The original melody of the loaded track, as it gets analysed. */
+export function onReferenceNotes(cb: (r: RefUpdate) => void) {
+  return listen<RefUpdate>("reference://notes", (e) => cb(e.payload));
+}
+
+/** Background (cache-only) separation, keyed by source id. */
+export function onStemsProgress(cb: (p: { id: string; fraction: number }) => void) {
+  return listen<{ id: string; fraction: number }>("stems://progress", (e) => cb(e.payload));
+}
+
+export function onStemsReady(cb: (e: { id: string }) => void) {
+  return listen<{ id: string }>("stems://ready", (e) => cb(e.payload));
+}
+
+export function onStemsError(cb: (e: { id: string; message: string | null }) => void) {
+  return listen<{ id: string; message: string | null }>("stems://error", (e) => cb(e.payload));
 }
 
 export function onDownloadProgress(cb: (p: { id: string; fraction: number }) => void) {

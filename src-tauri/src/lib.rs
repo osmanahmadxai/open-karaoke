@@ -1,6 +1,7 @@
 pub mod audio;
 mod meta;
 mod tools;
+mod usdb;
 mod youtube;
 
 use audio::analysis::{self, KeyEstimate};
@@ -9,12 +10,14 @@ use audio::separate::{Growing, GrowingWriter, Separator, MODEL, MODEL_RATE};
 use ringbuf::traits::Consumer;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 struct Dirs {
+    /// App data (settings that live outside the web view, e.g. the USDB login).
+    data: PathBuf,
     tools: PathBuf,
     cache: PathBuf,
     /// Separated instrumental/vocal stems, so repeat songs start instantly.
@@ -51,9 +54,142 @@ struct AppState {
     generation: Arc<AtomicU32>,
     /// The AI model, loaded once and reused for every song.
     separator: Arc<Mutex<Option<Separator>>>,
-    /// The running separation. Only one runs at a time, so two copies of the
-    /// model never compete for memory.
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The separation feeding the loaded song. Only one separation runs at a
+    /// time, so two copies of the model never compete for memory or CPU.
+    worker: Mutex<Option<Worker>>,
+    /// A separation that only fills the stem cache: a song the user left
+    /// before it finished, or one prepared ahead of time from the main page.
+    background: Mutex<Option<Worker>>,
+    /// Set while singing (stage / Voice Lab): background work waits so it
+    /// never competes with the real-time audio.
+    bg_paused: AtomicBool,
+    app: AppHandle,
+    /// Bumped per loaded track; stale melody analysis stops.
+    ref_gen: AtomicU32,
+    /// The melody of the loaded track, as analysed so far.
+    reference: Mutex<RefUpdate>,
+}
+
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct RefUpdate {
+    notes: Vec<audio::reference::Note>,
+    /// The whole song has been analysed.
+    complete: bool,
+}
+
+/// Pitch-track the loaded track's guide vocal into note bars, in the
+/// background, streaming results as "reference://notes". Call whenever the
+/// engine gets a new track (new song, key/tempo change).
+fn start_reference(state: &AppState) {
+    let id = state.ref_gen.fetch_add(1, Relaxed) + 1;
+    let app = state.app.clone();
+    let publish = move |state: &AppState, update: RefUpdate| {
+        *state.reference.lock().unwrap() = update.clone();
+        let _ = state.app.emit("reference://notes", update);
+    };
+    let track = state.engine.current_track();
+    // The basic remover's "guide" is the full mix, not a voice.
+    let vocal_removed = state.song.lock().unwrap().vocal_removed;
+    let Some(guide) = track.as_ref().and_then(|t| t.guide.clone()).filter(|_| !vocal_removed) else {
+        publish(state, RefUpdate { notes: Vec::new(), complete: true });
+        return;
+    };
+    let sr = state.engine.sample_rate();
+    let offset = track.map(|t| t.guide_offset).unwrap_or(0) as f32 / sr as f32;
+    // A complete vocal is analysed in a second or two: publish once, so the
+    // previous bars (same song before a key change, or before separation
+    // finished) are replaced in one step. A growing one streams as it fills.
+    let streaming = matches!(guide, Buf::Growing(_));
+    if streaming {
+        publish(state, RefUpdate::default());
+    }
+    let _ = std::thread::Builder::new().name("reference-melody".into()).spawn(move || {
+        let state = app.state::<AppState>();
+        let mut a = audio::reference::Analyzer::new(sr);
+        let mut last_emit = Instant::now();
+        let mut emitted = 0usize;
+        loop {
+            if state.ref_gen.load(Relaxed) != id {
+                return;
+            }
+            let ready = guide.ready();
+            let start = a.consumed * 2;
+            // Ten seconds per step, so early notes show up quickly.
+            let upto = ready.len().min(start + sr as usize * 20);
+            let progressed = upto > start;
+            if progressed {
+                a.feed(&ready[start..upto]);
+            }
+            let complete = a.consumed * 2 >= guide.total_samples();
+            let due = complete || (streaming && a.consumed > emitted && (!progressed || last_emit.elapsed() > Duration::from_millis(800)));
+            if due {
+                if state.ref_gen.load(Relaxed) != id {
+                    return;
+                }
+                publish(&state, RefUpdate { notes: a.notes(offset), complete });
+                last_emit = Instant::now();
+                emitted = a.consumed;
+            }
+            if complete {
+                return;
+            }
+            if !progressed {
+                // Still separating: wait for more of the vocal.
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+    });
+}
+
+/// The loaded track's melody as analysed so far.
+#[tauri::command]
+fn reference_notes(state: State<'_, AppState>) -> RefUpdate {
+    state.reference.lock().unwrap().clone()
+}
+
+/// Lets the app steer a separation thread between model chunks.
+struct JobCtl {
+    /// Source id; names the cached stems.
+    id: String,
+    cancel: AtomicBool,
+    /// No longer feeding playback: only the cache is written, and the job
+    /// pauses with `bg_paused`.
+    detached: AtomicBool,
+}
+
+struct Worker {
+    handle: std::thread::JoinHandle<()>,
+    ctl: Arc<JobCtl>,
+}
+
+impl Worker {
+    fn running(slot: &Mutex<Option<Worker>>) -> bool {
+        slot.lock().unwrap().as_ref().is_some_and(|w| !w.handle.is_finished())
+    }
+
+    /// Cancel and wait (at most one model chunk), so the model is free again.
+    async fn stop(slot: &Mutex<Option<Worker>>) {
+        let w = slot.lock().unwrap().take();
+        if let Some(w) = w {
+            w.ctl.cancel.store(true, Relaxed);
+            let _ = blocking(move || w.handle.join()).await;
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct StemsProgress {
+    id: String,
+    fraction: f64,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct StemsEvent {
+    id: String,
+    message: Option<String>,
 }
 
 type Res<T> = Result<T, String>;
@@ -136,6 +272,7 @@ async fn apply_track(state: &AppState) -> Res<SongInfo> {
     };
     let pos = (source_pos / tempo as f64) as u64;
     state.engine.set_track(Some(Arc::new(track)), pos);
+    start_reference(state);
     Ok(info(&state.song.lock().unwrap()))
 }
 
@@ -161,6 +298,29 @@ async fn search_songs(query: String) -> Res<Vec<meta::SongMeta>> {
 #[tauri::command]
 async fn get_lyrics(artist: String, title: String, album: String, duration: f64) -> Res<meta::Lyrics> {
     meta::lyrics(&artist, &title, &album, duration).await
+}
+
+/// The USDB account's user name, if one is set up.
+#[tauri::command]
+fn usdb_account(state: State<'_, AppState>) -> Option<String> {
+    usdb::account(&state.dirs.data)
+}
+
+#[tauri::command]
+async fn usdb_sign_in(state: State<'_, AppState>, user: String, pass: String) -> Res<String> {
+    usdb::sign_in(&state.dirs.data, &user, &pass).await
+}
+
+#[tauri::command]
+fn usdb_sign_out(state: State<'_, AppState>) {
+    usdb::forget(&state.dirs.data);
+}
+
+/// The UltraStar file for a song (lyrics + notes), if USDB has one.
+#[tauri::command]
+async fn usdb_find(state: State<'_, AppState>, artist: String, title: String, refresh: bool) -> Res<Option<usdb::UsdbSong>> {
+    let data = state.dirs.data.clone();
+    usdb::find_cached(&data, &artist, &title, refresh).await
 }
 
 #[tauri::command]
@@ -218,12 +378,9 @@ struct SeparateError {
 async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String, id: String, job: u32) -> Res<SongInfo> {
     state.engine.pause();
     let gen = state.generation.fetch_add(1, Relaxed) + 1;
-    // The bump above tells a running separation to stop; wait for it (at
+    // Stop the separation feeding the previous recording; wait for it (at
     // most one model chunk) so the model is free and memory isn't doubled.
-    let previous = state.worker.lock().unwrap().take();
-    if let Some(handle) = previous {
-        let _ = blocking(move || handle.join()).await;
-    }
+    Worker::stop(&state.worker).await;
     let sr = state.engine.sample_rate();
     let (inst_wav, vox_wav) = stem_paths(&state.dirs.stems, &id)?;
     let fresh = |s: &AppState| s.generation.load(Relaxed) == gen;
@@ -259,6 +416,12 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
     if !audio::separate::AVAILABLE {
         return Err(audio::separate::UNAVAILABLE.into());
     }
+    // This song needs the model now: background preparation gives way (it
+    // is picked up again later from the main page).
+    Worker::stop(&state.background).await;
+    if !fresh(&state) {
+        return Err("superseded".into());
+    }
     let model = tools::ensure_model(&app, &state.dirs.tools).await?;
     let p = PathBuf::from(&path);
     let (mix, key) = blocking(move || -> Res<_> {
@@ -274,6 +437,7 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
     let frames = ((mix.len() / 2) as f64 * sr as f64 / MODEL_RATE as f64).round() as usize;
     let (inst_buf, inst_w) = Growing::new(frames * 2);
     let (vox_buf, vox_w) = Growing::new(frames * 2);
+    let id_for_job = id.clone();
     let info_now = {
         let mut s = state.song.lock().unwrap();
         *s = Song {
@@ -291,7 +455,9 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
     };
     let track = Track { audio: Buf::Growing(inst_buf.clone()), guide: Some(Buf::Growing(vox_buf.clone())), guide_offset: 0 };
     state.engine.set_track(Some(Arc::new(track)), 0);
+    start_reference(&state);
 
+    let ctl = Arc::new(JobCtl { id: id_for_job, cancel: AtomicBool::new(false), detached: AtomicBool::new(false) });
     let work = SeparationJob {
         app: app.clone(),
         job,
@@ -300,19 +466,78 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
         mix,
         sr,
         gen,
-        inst_w,
-        vox_w,
-        inst_buf,
-        vox_buf,
+        live: Some(Live { inst_w, vox_w, inst_buf, vox_buf }),
         inst_wav,
         vox_wav,
+        ctl: ctl.clone(),
     };
     let handle = std::thread::Builder::new()
         .name("vocal-separation".into())
         .spawn(move || work.run())
         .map_err(|e| e.to_string())?;
-    *state.worker.lock().unwrap() = Some(handle);
+    *state.worker.lock().unwrap() = Some(Worker { handle, ctl });
     Ok(info_now)
+}
+
+/// Separate a song straight into the stem cache, without loading it, so it
+/// starts instantly later. Returns `false` if it was already cached and
+/// `true` once the work has started ("stems://progress", then "stems://ready"
+/// or "stems://error"). Fails with "busy" while another separation runs or
+/// while singing.
+#[tauri::command]
+async fn stems_prepare(app: AppHandle, state: State<'_, AppState>, path: String, id: String) -> Res<bool> {
+    let (inst_wav, vox_wav) = stem_paths(&state.dirs.stems, &id)?;
+    if inst_wav.is_file() && vox_wav.is_file() {
+        return Ok(false);
+    }
+    if !audio::separate::AVAILABLE {
+        return Err(audio::separate::UNAVAILABLE.into());
+    }
+    let busy = |s: &AppState| s.bg_paused.load(Relaxed) || Worker::running(&s.worker) || Worker::running(&s.background);
+    if busy(&state) {
+        return Err("busy".into());
+    }
+    let model = tools::ensure_model(&app, &state.dirs.tools).await?;
+    let p = PathBuf::from(&path);
+    let mix = blocking(move || audio::decode::decode_file(&p, MODEL_RATE)).await??;
+    // Decoding takes a moment; the user may have started singing meanwhile.
+    if busy(&state) {
+        return Err("busy".into());
+    }
+    let ctl = Arc::new(JobCtl { id, cancel: AtomicBool::new(false), detached: AtomicBool::new(true) });
+    let work = SeparationJob {
+        app: app.clone(),
+        job: 0,
+        separator: state.separator.clone(),
+        model,
+        mix,
+        sr: MODEL_RATE,
+        gen: 0,
+        live: None,
+        inst_wav,
+        vox_wav,
+        ctl: ctl.clone(),
+    };
+    let handle = std::thread::Builder::new()
+        .name("vocal-separation-bg".into())
+        .spawn(move || work.run())
+        .map_err(|e| e.to_string())?;
+    *state.background.lock().unwrap() = Some(Worker { handle, ctl });
+    Ok(true)
+}
+
+/// Pause (while singing) or resume background separation.
+#[tauri::command]
+fn background_pause(state: State<'_, AppState>, paused: bool) {
+    state.bg_paused.store(paused, Relaxed);
+}
+
+/// Buffers a separation streams into while its song is playing.
+struct Live {
+    inst_w: GrowingWriter,
+    vox_w: GrowingWriter,
+    inst_buf: Arc<Growing>,
+    vox_buf: Arc<Growing>,
 }
 
 struct SeparationJob {
@@ -324,25 +549,33 @@ struct SeparationJob {
     mix: Vec<f32>,
     sr: u32,
     gen: u32,
-    inst_w: GrowingWriter,
-    vox_w: GrowingWriter,
-    inst_buf: Arc<Growing>,
-    vox_buf: Arc<Growing>,
+    /// None for cache-only (background) jobs.
+    live: Option<Live>,
     inst_wav: PathBuf,
     vox_wav: PathBuf,
+    ctl: Arc<JobCtl>,
 }
 
 impl SeparationJob {
     fn run(self) {
         let app = self.app.clone();
-        let (gen, job) = (self.gen, self.job);
-        let (inst_buf, vox_buf) = (self.inst_buf.clone(), self.vox_buf.clone());
+        let (gen, job, ctl) = (self.gen, self.job, self.ctl.clone());
+        let bufs = self.live.as_ref().map(|l| (l.inst_buf.clone(), l.vox_buf.clone()));
         let result = self.separate();
         let state = app.state::<AppState>();
-        if state.generation.load(Relaxed) != gen {
-            // Superseded: another song took over; it owns the UI now.
+        if result.is_ok() {
+            let _ = app.emit("stems://ready", StemsEvent { id: ctl.id.clone(), message: None });
+        }
+        if ctl.detached.load(Relaxed) || state.generation.load(Relaxed) != gen {
+            // Cache-only, or superseded by another song that owns the UI now.
+            if let Err(e) = result {
+                if ctl.detached.load(Relaxed) && e != "cancelled" && e != "superseded" {
+                    let _ = app.emit("stems://error", StemsEvent { id: ctl.id.clone(), message: Some(e) });
+                }
+            }
             return;
         }
+        let Some((inst_buf, vox_buf)) = bufs else { return };
         let result = result.and_then(|()| {
             // Swap the growing buffers for regular ones so key/tempo changes
             // work; same samples, so playback doesn't skip.
@@ -366,38 +599,68 @@ impl SeparationJob {
     }
 
     fn separate(self) -> Res<()> {
-        let Self { app, job, separator, model, mix, sr, gen, mut inst_w, mut vox_w, inst_wav, vox_wav, .. } = self;
+        let Self { app, job, separator, model, mix, sr, gen, mut live, inst_wav, vox_wav, ctl, .. } = self;
         let state = app.state::<AppState>();
         let cached = separator.lock().unwrap().take();
         let mut sep = match cached {
             Some(sep) => sep,
             None => Separator::load(&model, MODEL.config)?,
         };
-        let result = Self::stream(&app, &state, &mut sep, job, gen, &mix, sr, &mut inst_w, &mut vox_w);
+        let result = Self::stream(&app, &state, &mut sep, &ctl, job, gen, &mix, sr, live.as_mut());
         // Keep the model loaded for the next song, whatever happened.
         *separator.lock().unwrap() = Some(sep);
         let (inst_all, vox_all) = result?;
-        inst_w.finish();
-        vox_w.finish();
+        if let Some(l) = live {
+            l.inst_w.finish();
+            l.vox_w.finish();
+        }
+        // Written under a temporary name and renamed, so a crash or a quit
+        // mid-write never leaves a truncated file that looks cached.
+        let write = |path: &Path, data: &[f32]| -> Res<()> {
+            let tmp = path.with_extension("wav.part");
+            audio::decode::write_wav(&tmp, data, MODEL_RATE)?;
+            std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        };
         // A failed cache write only costs time next play.
-        let _ = audio::decode::write_wav(&inst_wav, &inst_all, MODEL_RATE)
-            .and_then(|_| audio::decode::write_wav(&vox_wav, &vox_all, MODEL_RATE));
+        if let Err(e) = write(&vox_wav, &vox_all).and_then(|_| write(&inst_wav, &inst_all)) {
+            if ctl.detached.load(Relaxed) {
+                return Err(format!("Couldn't save the separated song: {e}"));
+            }
+        }
         Ok(())
     }
 
+    /// Whether to keep going after a model chunk. A job feeding playback
+    /// stops when its song is replaced; a detached one only when cancelled,
+    /// and waits here while background work is paused (singing).
+    fn keep_going(state: &AppState, ctl: &JobCtl, gen: u32) -> bool {
+        loop {
+            if ctl.cancel.load(Relaxed) {
+                return false;
+            }
+            if !ctl.detached.load(Relaxed) {
+                return state.generation.load(Relaxed) == gen;
+            }
+            if !state.bg_paused.load(Relaxed) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Run the model over the song, streaming results into the playback
-    /// buffers. Returns the full-rate stems for the cache.
+    /// buffers (if any). Returns the full-rate stems for the cache.
     #[allow(clippy::too_many_arguments)]
     fn stream(
         app: &AppHandle,
         state: &AppState,
         sep: &mut Separator,
+        ctl: &JobCtl,
         job: u32,
         gen: u32,
         mix: &[f32],
         sr: u32,
-        inst_w: &mut GrowingWriter,
-        vox_w: &mut GrowingWriter,
+        mut live: Option<&mut Live>,
     ) -> Res<(Vec<f32>, Vec<f32>)> {
         let mut rs_inst = audio::decode::StreamResampler::new(MODEL_RATE, sr)?;
         let mut rs_vox = audio::decode::StreamResampler::new(MODEL_RATE, sr)?;
@@ -407,7 +670,7 @@ impl SeparationJob {
         let started = Instant::now();
         let mut failure: Option<String> = None;
         sep.run(mix, |seg, fraction| {
-            if state.generation.load(Relaxed) != gen {
+            if !Self::keep_going(state, ctl, gen) {
                 return false;
             }
             let base = inst_all.len();
@@ -415,12 +678,20 @@ impl SeparationJob {
             vox.extend(seg.iter().enumerate().map(|(i, &v)| mix[base + i] - v));
             inst_all.extend_from_slice(seg);
             vox_all.extend_from_slice(&vox);
-            for (rs, src, w) in [(&mut rs_inst, seg, &mut *inst_w), (&mut rs_vox, &vox[..], &mut *vox_w)] {
-                if let Err(e) = rs.push(src, &mut out) {
-                    failure = Some(e);
-                    return false;
+            if ctl.detached.load(Relaxed) {
+                let _ = app.emit("stems://progress", StemsProgress { id: ctl.id.clone(), fraction: fraction as f64 });
+                // Nobody listens to the playback buffers any more.
+                live = None;
+                return true;
+            }
+            if let Some(l) = live.as_deref_mut() {
+                for (rs, src, w) in [(&mut rs_inst, seg, &mut l.inst_w), (&mut rs_vox, &vox[..], &mut l.vox_w)] {
+                    if let Err(e) = rs.push(src, &mut out) {
+                        failure = Some(e);
+                        return false;
+                    }
+                    w.append(&out);
                 }
-                w.append(&out);
             }
             let ready = inst_all.len() as f64 / 2.0 / MODEL_RATE as f64;
             let speed = ready / started.elapsed().as_secs_f64().max(1e-3);
@@ -428,10 +699,12 @@ impl SeparationJob {
             true
         })
         .map_err(|e| failure.clone().unwrap_or(e))?;
-        rs_inst.flush(&mut out)?;
-        inst_w.append(&out);
-        rs_vox.flush(&mut out)?;
-        vox_w.append(&out);
+        if let Some(l) = live {
+            rs_inst.flush(&mut out)?;
+            l.inst_w.append(&out);
+            rs_vox.flush(&mut out)?;
+            l.vox_w.append(&out);
+        }
         Ok((inst_all, vox_all))
     }
 }
@@ -492,10 +765,24 @@ async fn song_transform(state: State<'_, AppState>, semitones: f32, tempo: f32) 
 
 #[tauri::command]
 fn song_unload(state: State<'_, AppState>) {
+    // A separation still running for this song finishes in the background
+    // so the song starts instantly next time. Detach before bumping the
+    // generation, or the job would see the bump and stop.
+    let fg = state.worker.lock().unwrap().take();
+    if let Some(w) = fg.filter(|w| !w.handle.is_finished()) {
+        w.ctl.detached.store(true, Relaxed);
+        if let Some(old) = state.background.lock().unwrap().replace(w) {
+            // Exits at its next model chunk and is picked up again later.
+            old.ctl.cancel.store(true, Relaxed);
+        }
+    }
     state.generation.fetch_add(1, Relaxed);
     state.engine.pause();
     state.engine.set_track(None, 0);
     *state.song.lock().unwrap() = Song::default();
+    state.ref_gen.fetch_add(1, Relaxed);
+    *state.reference.lock().unwrap() = RefUpdate::default();
+    let _ = state.app.emit("reference://notes", RefUpdate::default());
 }
 
 // ------------------------------------------------------------- transport --
@@ -671,9 +958,11 @@ struct Tick {
     ended: bool,
     recording: bool,
     mic: f32,
+    /// Microphone channel being sung into (0 = left / SingStar blue).
+    mic_channel: u32,
     out: f32,
-    /// [song seconds, sung MIDI, corrected MIDI, target note, voiced 0/1]
-    pitch: Vec<(f64, f32, f32, i32, u8)>,
+    /// [song seconds, sung MIDI, corrected MIDI, target note, voiced 0/1, singer (mic channel)]
+    pitch: Vec<(f64, f32, f32, i32, u8, u8)>,
     score: Score,
     /// Voice Lab: [state, position s, length s]
     lab: (u32, f64, f64),
@@ -723,7 +1012,8 @@ fn spawn_ticker(app: AppHandle, engine: Arc<Engine>, generation: Arc<AtomicU32>)
                 if let Some(cons) = engine.frames.lock().unwrap().as_mut() {
                     while let Some(f) = cons.try_pop() {
                         let fr = f.frame;
-                        if fr.voiced && playing {
+                        // The classic score follows the main singer; duets are scored per mic in the UI.
+                        if fr.voiced && playing && f.ch == 0 {
                             let dev = (fr.input - fr.target as f32).abs();
                             let acc = (1.0 - dev / 0.5).clamp(0.0, 1.0);
                             acc_sum += acc as f64;
@@ -739,7 +1029,7 @@ fn spawn_ticker(app: AppHandle, engine: Arc<Engine>, generation: Arc<AtomicU32>)
                                 score.streak = 0;
                             }
                         }
-                        pitch.push((f.pos as f64 / sr, fr.input, fr.output, fr.target, fr.voiced as u8));
+                        pitch.push((f.pos as f64 / sr, fr.input, fr.output, fr.target, fr.voiced as u8, f.ch));
                     }
                 }
                 let voiced_frames = (score.sung / 0.004).max(1.0) as f64;
@@ -752,6 +1042,7 @@ fn spawn_ticker(app: AppHandle, engine: Arc<Engine>, generation: Arc<AtomicU32>)
                     ended: sh.ended.load(Relaxed),
                     recording: sh.flags.recording.load(Relaxed),
                     mic: sh.mic_peak.get(),
+                    mic_channel: sh.mic_channel.load(Relaxed),
                     out: sh.out_peak.get(),
                     pitch,
                     score,
@@ -785,7 +1076,7 @@ pub fn run() {
                 .audio_dir()
                 .map(|d| d.join("Open Karaoke"))
                 .unwrap_or_else(|_| data.join("recordings"));
-            let dirs = Dirs { tools: data.join("bin"), cache: cache.clone(), stems: stems.clone(), recordings };
+            let dirs = Dirs { data: data.clone(), tools: data.join("bin"), cache: cache.clone(), stems: stems.clone(), recordings };
             std::fs::create_dir_all(&dirs.tools)?;
             std::fs::create_dir_all(&dirs.cache)?;
             std::fs::create_dir_all(&dirs.stems)?;
@@ -797,7 +1088,7 @@ pub fn run() {
             let tools_dir = dirs.tools.clone();
             tauri::async_runtime::spawn(async move {
                 youtube::prune_cache(&cache, 3 * 1024 * 1024 * 1024);
-                youtube::prune_cache(&stems, 3 * 1024 * 1024 * 1024);
+                youtube::prune_cache(&stems, 4 * 1024 * 1024 * 1024);
                 tools::maybe_update_ytdlp(&tools_dir).await;
             });
 
@@ -808,6 +1099,11 @@ pub fn run() {
                 generation,
                 separator: Arc::new(Mutex::new(None)),
                 worker: Mutex::new(None),
+                background: Mutex::new(None),
+                bg_paused: AtomicBool::new(false),
+                app: app.handle().clone(),
+                ref_gen: AtomicU32::new(0),
+                reference: Mutex::new(RefUpdate::default()),
             });
             Ok(())
         })
@@ -816,10 +1112,17 @@ pub fn run() {
             tools_install,
             search_songs,
             get_lyrics,
+            usdb_account,
+            usdb_sign_in,
+            usdb_sign_out,
+            usdb_find,
             yt_search,
             yt_download,
             song_separate,
             stems_cached,
+            stems_prepare,
+            background_pause,
+            reference_notes,
             song_vocal_removal,
             song_transform,
             song_unload,

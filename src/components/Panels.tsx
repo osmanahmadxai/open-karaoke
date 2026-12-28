@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { switchSource, switchToVocalRemover, transform } from "../lib/loader";
 import { formatTime, HARMONIES, keyName, NOTE_NAMES, SCALES } from "../lib/music";
 import { FX_PRESETS, SOUND_KEYS, TUNE_PRESETS, type Preset } from "../lib/presets";
-import { useStore, type Tab } from "../lib/store";
+import { needsRomanization, usePhonetic } from "../lib/romanize";
+import { useStore, type Tab, type UltraState } from "../lib/store";
+import { loadUltrastar, setUltrastarEnabled } from "../lib/ultrastar";
+import { api } from "../lib/api";
 import { db, Group, ms, ParamSlider, ParamToggle, pct, Segmented, Select, semis, Slider, Toggle } from "./Controls";
 
 function matches(values: Record<string, number>, params: Record<string, number>) {
@@ -112,7 +115,7 @@ export function TunePanel() {
   return (
     <div className="panel">
       <Group title="Autotune">
-        <ParamToggle name="tune_enabled" label="Pitch correction" hint="Snaps your voice to the song's key" />
+        <ParamToggle name="tune_enabled" label="Pitch correction" hint="Off = your natural voice (no correction, pitch shift, vibrato or harmonies)" />
         <PresetRow presets={TUNE_PRESETS} />
       </Group>
       <MyPresets />
@@ -147,6 +150,10 @@ export function TunePanel() {
         )}
       </Group>
 
+      <div
+        style={params.tune_enabled > 0.5 ? undefined : { opacity: 0.4 }}
+        title={params.tune_enabled > 0.5 ? undefined : "Pitch correction is off: these have no effect"}
+      >
       <Group title="Correction">
         <ParamSlider name="tune_retune_ms" label="Retune speed" min={0} max={400} step={1} format={(v) => (v < 1 ? "Instant" : ms(v))} left="Robotic" right="Natural" reset={40} />
         <ParamSlider name="tune_amount" label="Amount" min={0} max={1} format={pct} reset={1} />
@@ -176,6 +183,7 @@ export function TunePanel() {
         <ParamSlider name="doubler" label="Doubler" min={0} max={1} format={(v) => (v < 0.01 ? "Off" : pct(v))} reset={0} />
         <p className="help">Harmonies follow the scale, so a "3rd above" is always a note that belongs to the key.</p>
       </Group>
+      </div>
     </div>
   );
 }
@@ -244,9 +252,22 @@ export function MixPanel() {
   );
 }
 
+const signed = (s: number) => `${s >= 0 ? "+" : ""}${s.toFixed(2)} s`;
+const ALIGNED: Record<UltraState["alignedBy"], (offset: number) => string> = {
+  melody: (o) => `Lined up with the sung melody (${signed(o)}).`,
+  lyrics: (o) => `Lined up with the LRCLIB lyrics for now (${signed(o)}); refined once the vocals are separated.`,
+  none: () => "Using the file's own timing until the vocals are separated.",
+};
+
 export function SongPanel() {
   const song = useStore((s) => s.song);
   const patchSong = useStore((s) => s.patchSong);
+  const [usdbAccount, setUsdbAccount] = useState<string | null>(null);
+  useEffect(() => {
+    api.usdbAccount().then(setUsdbAccount).catch(() => {});
+  }, []);
+  const phonetic = usePhonetic((s) => s.on);
+  const togglePhonetic = usePhonetic((s) => s.toggle);
   const info = song?.info;
   const [semi, setSemi] = useState(0);
   const [tempo, setTempo] = useState(1);
@@ -268,6 +289,7 @@ export function SongPanel() {
   };
 
   const nudge = (d: number) => patchSong({ userOffset: Math.round((song.userOffset + d) * 100) / 100 });
+  const foreign = needsRomanization(song.lyrics.lines?.map((l) => l.text).join("\n") ?? song.lyrics.plain ?? "");
   const busyLoading = song.phase === "searching" || song.phase === "downloading";
 
   return (
@@ -312,6 +334,31 @@ export function SongPanel() {
             </>
           )}
         </p>
+        {song.ultrastar ? (
+          <Toggle
+            on={song.ultrastar.enabled}
+            onChange={setUltrastarEnabled}
+            label="UltraStar lyrics and notes"
+            hint={`USDB #${song.ultrastar.usdbId}: ${song.ultrastar.artist} – ${song.ultrastar.title}. ${ALIGNED[song.ultrastar.alignedBy](song.ultrastar.offset)} Off: LRCLIB lyrics and the melody heard in the vocals.`}
+          />
+        ) : (
+          usdbAccount && (
+            <p className="help">
+              No UltraStar file for this song.{" "}
+              <button className="link" onClick={() => void loadUltrastar(song.meta, () => useStore.getState().song?.meta.id === song.meta.id, true)}>
+                Search USDB again
+              </button>
+            </p>
+          )
+        )}
+        {foreign && (
+          <Toggle
+            on={phonetic}
+            onChange={togglePhonetic}
+            label="Phonetic lyrics"
+            hint="Show how the words sound, in Latin letters (Korean, Japanese kana, Chinese, Cyrillic, Greek)"
+          />
+        )}
       </Group>
 
       <Group title="Recording">

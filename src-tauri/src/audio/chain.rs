@@ -90,6 +90,9 @@ pub struct VocalChain {
     dbl_delay: [DelayLine; 2],
     voices: [f32; MAX_VOICES],
     level_env: f32,
+    /// Smoothed 0..1 amount of the pitch section in the output; follows
+    /// `tune_enabled` with a short crossfade so toggling never clicks.
+    tune_wet: f32,
 }
 
 impl VocalChain {
@@ -110,6 +113,7 @@ impl VocalChain {
             dbl_delay: [DelayLine::new((fs * 0.013) as usize), DelayLine::new((fs * 0.021) as usize)],
             voices: [0.0; MAX_VOICES],
             level_env: 0.0,
+            tune_wet: 1.0,
         }
     }
 
@@ -136,6 +140,8 @@ impl VocalChain {
         let (dl_mix, dl_ms, dl_fb) = (p.delay_mix.get(), p.delay_ms.get(), p.delay_feedback.get());
         let (rv_mix, rv_size, rv_damp) = (p.reverb_mix.get(), p.reverb_size.get(), p.reverb_damp.get());
         let spread = p.harmony_spread.get().clamp(0.0, 1.0);
+        let wet_target = if p.tune_enabled.get() > 0.5 { 1.0 } else { 0.0 };
+        let wet_coef = 1.0 - (-1.0 / (0.015 * fs)).exp();
         self.detector.cutoff = 0.86;
 
         out.clear();
@@ -152,15 +158,20 @@ impl VocalChain {
             }
 
             self.psola.process(x, &mut self.voices);
+            // With the pitch section off, the lead is the (latency-aligned)
+            // dry voice and every synthesized voice is muted.
+            self.tune_wet += (wet_target - self.tune_wet) * wet_coef;
+            let w = self.tune_wet;
             let dry = self.psola.dry();
-            let lead = dry * (1.0 - mix) + self.voices[LEAD] * mix;
+            let wet_mix = mix * w;
+            let lead = dry * (1.0 - wet_mix) + self.voices[LEAD] * wet_mix;
 
             // Harmonies and doubles are panned around the centred lead.
             let pan = |v: f32, pos: f32| (v * (0.5 - 0.5 * pos).sqrt(), v * (0.5 + 0.5 * pos).sqrt());
-            let (al, ar) = pan(self.voices[HARM_A], -spread * 0.6);
-            let (bl, br) = pan(self.voices[HARM_B], spread * 0.6);
-            let dbl_l = self.dbl_delay[0].run(self.voices[DBL_L]);
-            let dbl_r = self.dbl_delay[1].run(self.voices[DBL_R]);
+            let (al, ar) = pan(self.voices[HARM_A] * w, -spread * 0.6);
+            let (bl, br) = pan(self.voices[HARM_B] * w, spread * 0.6);
+            let dbl_l = self.dbl_delay[0].run(self.voices[DBL_L] * w);
+            let dbl_r = self.dbl_delay[1].run(self.voices[DBL_R] * w);
             let mut l = lead * 0.707 + al + bl + dbl_l * 0.8;
             let mut r = lead * 0.707 + ar + br + dbl_r * 0.8;
 
@@ -282,7 +293,9 @@ impl VocalChain {
             );
         }
 
-        PitchFrame { voiced: true, input: m, output: m + shift, target: note, clarity: est.clarity, level_db }
+        // Bypassed: what you hear is your own pitch.
+        let output = if enabled { m + shift } else { m };
+        PitchFrame { voiced: true, input: m, output, target: note, clarity: est.clarity, level_db }
     }
 }
 
@@ -326,5 +339,45 @@ mod tests {
         }
         let cents = 1200.0 * (got / 440.0).log2();
         assert!(cents.abs() < 12.0, "output {got} Hz ({cents} cents from A4)");
+    }
+
+    #[test]
+    fn disabled_tune_bypasses_whole_pitch_section() {
+        let fs = 48_000.0;
+        let p = Params::default();
+        p.tune_enabled.set(0.0);
+        // Leftovers from presets like Chipmunk / Diva / Choir must not leak through.
+        p.tune_transpose.set(12.0);
+        p.tune_formant.set(7.0);
+        p.tune_vibrato_depth.set(40.0);
+        p.harmony_a.set(2.0);
+        p.doubler.set(0.5);
+        p.reverb_mix.set(0.0);
+        p.gate_db.set(-80.0);
+        let mut chain = VocalChain::new(fs);
+        let f = 440.0 * 2f32.powf(-0.4 / 12.0);
+        let input: Vec<f32> = (0..fs as usize)
+            .map(|i| {
+                let t = i as f32 / fs;
+                (1..6).map(|h| (std::f32::consts::TAU * f * h as f32 * t).sin() / h as f32).sum::<f32>() * 0.2
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut frames = Vec::new();
+        chain.process(&input, &mut out, &p, |fr| frames.push(fr));
+        let last = frames.iter().rev().find(|f| f.voiced).expect("voiced frames");
+        assert!((last.output - last.input).abs() < 1e-6, "{last:?}");
+
+        let mut det = PitchDetector::new(fs);
+        let mut got = 0.0;
+        for s in out.chunks(2).skip(fs as usize / 2) {
+            if let Some(e) = det.push(s[0]) {
+                if e.clarity > 0.8 {
+                    got = e.freq;
+                }
+            }
+        }
+        let cents = 1200.0 * (got / f).log2();
+        assert!(cents.abs() < 5.0, "output {got} Hz, expected untouched {f} Hz ({cents} cents off)");
     }
 }

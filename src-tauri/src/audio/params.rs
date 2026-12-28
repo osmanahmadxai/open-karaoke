@@ -90,6 +90,8 @@ params! {
     vocal = 0.9,
     monitor = 1.0,
     record_latency_ms = -1.0, // <0 = automatic
+    duet = 0.0,           // 1 = two players: each mic channel gets its own vocal chain and score
+    mic_channel = 0.0,    // multi-channel mics: 0 auto (loudest), 1 first/left, 2 second/right, 3 mix all
     drone = 0.0,          // Voice Lab key drone level
 }
 

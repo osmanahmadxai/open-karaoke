@@ -2,8 +2,11 @@ import { useEffect } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, onDownloadProgress, onTick } from "./lib/api";
 import { closeSong, listenForSeparation } from "./lib/loader";
+import { listenForMelody } from "./lib/melody";
+import { startPreparing } from "./lib/prepare";
 import { handleTick, useStore } from "./lib/store";
-import { Back, Expand, Mic, Panel, Settings as SettingsIcon } from "./components/Icons";
+import { Back, Expand, Mic, Panel, Settings as SettingsIcon, Users } from "./components/Icons";
+import { Teams } from "./components/Teams";
 import { Search } from "./components/Search";
 import { openAudio, Settings } from "./components/Settings";
 import { Setup } from "./components/Setup";
@@ -48,8 +51,8 @@ function TitleBar() {
   const set = useStore((s) => s.set);
   return (
     <div className={`titlebar ${isMac ? "" : "win"}`} data-tauri-drag-region>
-      {view === "stage" || view === "lab" ? (
-        <button className="icon-btn" onClick={view === "lab" ? () => set({ view: "search" }) : closeSong} title="Back to search (Esc)">
+      {view === "stage" || view === "lab" || view === "teams" ? (
+        <button className="icon-btn" onClick={view === "stage" ? closeSong : () => set({ view: "search" })} title="Back to search (Esc)">
           <Back />
         </button>
       ) : (
@@ -59,10 +62,15 @@ function TitleBar() {
         </div>
       )}
       <div className="spacer" data-tauri-drag-region />
-      {view === "search" && (
-        <button className="btn small" onClick={() => set({ view: "lab" })} title="Test your sound">
-          <Mic /> Voice Lab
-        </button>
+      {(view === "search" || view === "teams") && (
+        <>
+          <button className={`btn small ${view === "teams" ? "active" : ""}`} onClick={() => set({ view: "teams" })} title="Blue team vs red team">
+            <Users /> Teams
+          </button>
+          <button className="btn small" onClick={() => set({ view: "lab" })} title="Test your sound">
+            <Mic /> Voice Lab
+          </button>
+        </>
       )}
       {(view === "stage" || view === "lab") && (
         <>
@@ -115,6 +123,13 @@ function useShortcuts() {
       if (target.tagName === "INPUT" && (target as HTMLInputElement).type !== "range") return;
       if (target.tagName === "SELECT") return;
       const s = useStore.getState();
+      if (s.view === "teams") {
+        if (e.key === "Escape") {
+          if (s.settingsOpen) s.set({ settingsOpen: false });
+          else s.set({ view: "search" });
+        }
+        return;
+      }
       if (s.view === "lab") {
         if (e.key === "Escape") {
           if (s.settingsOpen) s.set({ settingsOpen: false });
@@ -172,6 +187,8 @@ export default function App() {
   useEffect(() => {
     const tick = onTick(handleTick);
     const stopSeparation = listenForSeparation();
+    const stopPreparing = startPreparing();
+    const stopMelody = listenForMelody();
     const dl = onDownloadProgress((p) => {
       const song = useStore.getState().song;
       if (song?.phase === "downloading") useStore.getState().patchSong({ progress: p.fraction });
@@ -184,6 +201,8 @@ export default function App() {
     return () => {
       void tick.then((f) => f());
       stopSeparation();
+      stopPreparing();
+      stopMelody();
       void dl.then((f) => f());
     };
   }, []);
@@ -195,6 +214,7 @@ export default function App() {
       {view === "search" && <Search />}
       {view === "stage" && <Stage />}
       {view === "lab" && <VoiceLab />}
+      {view === "teams" && <Teams />}
       <Settings />
       <Toasts />
     </div>
