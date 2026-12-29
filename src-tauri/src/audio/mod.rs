@@ -1,11 +1,14 @@
 pub mod analysis;
 pub mod chain;
+pub mod channels;
 pub mod decode;
 pub mod engine;
 pub mod fx;
+pub mod jitter;
 pub mod params;
 pub mod pitch;
 pub mod psola;
+pub mod reference;
 pub mod scale;
 pub mod separate;
 pub mod stretch;

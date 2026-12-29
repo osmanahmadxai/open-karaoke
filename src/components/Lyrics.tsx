@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { lineAt, type Line } from "../lib/lrc";
+import { useRomanizer, type Romanizer } from "../lib/romanize";
 import { songTime, useStore } from "../lib/store";
 
 const LEAD_IN = 3; // seconds of countdown before a line after a break
@@ -31,8 +32,22 @@ export function Lyrics() {
   );
 }
 
+/** A lyric line with its phonetic version underneath (when it differs). */
+function LineText({ text, roman }: { text: string | undefined; roman: Romanizer | null }) {
+  if (!text) return <>{" "}</>;
+  const r = roman?.(text);
+  return (
+    <>
+      {text}
+      {r && r !== text && <div className="roman">{r}</div>}
+    </>
+  );
+}
+
 function SyncedLyrics({ lines }: { lines: Line[] }) {
   const meta = useStore((s) => s.song?.meta);
+  const texts = useMemo(() => lines.map((l) => l.text), [lines]);
+  const roman = useRomanizer(texts);
   const [idx, setIdx] = useState(-1);
   const [count, setCount] = useState(0);
   const idxRef = useRef(-1);
@@ -93,26 +108,40 @@ function SyncedLyrics({ lines }: { lines: Line[] }) {
           <div className="intro-artist">{meta?.artist}</div>
           {lines[0] && (
             <div className="lyric-line next" style={{ marginTop: 36 }}>
-              {lines[0].text}
+              <LineText text={lines[0].text} roman={roman} />
             </div>
           )}
         </>
       ) : (
         <>
-          <div className="lyric-line prev">{lines[idx - 1]?.text ?? " "}</div>
-          <div className={`lyric-line current ${inBreak ? "" : "active"}`} key={idx} style={inBreak ? { opacity: 0.35 } : undefined}>
-            {cur?.words.map((w, k) => (
-              <span key={k}>
-                <span className="w" ref={(el) => {
-                    wordEls.current[k] = el;
-                  }}>
-                  {w.text}
-                </span>{" "}
-              </span>
-            ))}
+          <div className="lyric-line prev">
+            <LineText text={lines[idx - 1]?.text} roman={roman} />
           </div>
-          <div className="lyric-line next">{lines[idx + 1]?.text ?? " "}</div>
-          <div className="lyric-line next2">{lines[idx + 2]?.text ?? " "}</div>
+          <div className={`lyric-line current ${inBreak ? "" : "active"}`} key={idx} style={inBreak ? { opacity: 0.35 } : undefined}>
+            {cur?.words.map((w, k) => {
+              // Phonetics sit under each word and fill with the same wipe.
+              const r = roman?.(w.text);
+              return (
+                <span key={k}>
+                  <span
+                    className={`wr ${roman ? "ruby" : ""}`}
+                    ref={(el) => {
+                      wordEls.current[k] = el;
+                    }}
+                  >
+                    <span className="w">{w.text}</span>
+                    {roman && <span className="w-roman">{r && r !== w.text ? r : " "}</span>}
+                  </span>{" "}
+                </span>
+              );
+            })}
+          </div>
+          <div className="lyric-line next">
+            <LineText text={lines[idx + 1]?.text} roman={roman} />
+          </div>
+          <div className="lyric-line next2">
+            <LineText text={lines[idx + 2]?.text} roman={roman} />
+          </div>
         </>
       )}
     </div>
@@ -122,6 +151,8 @@ function SyncedLyrics({ lines }: { lines: Line[] }) {
 /** Unsynced lyrics scroll in proportion to the song's progress. */
 function PlainLyrics({ text }: { text: string }) {
   const ref = useRef<HTMLDivElement>(null);
+  const texts = useMemo(() => text.split("\n"), [text]);
+  const roman = useRomanizer(texts);
   useEffect(() => {
     let raf = 0;
     const loop = () => {
@@ -138,7 +169,14 @@ function PlainLyrics({ text }: { text: string }) {
   }, []);
   return (
     <div className="plain-lyrics" ref={ref}>
-      {text}
+      {roman
+        ? texts.map((t, k) => (
+            <div key={k}>
+              {t || " "}
+              {t && roman(t) !== t && <div className="roman">{roman(t)}</div>}
+            </div>
+          ))
+        : text}
     </div>
   );
 }

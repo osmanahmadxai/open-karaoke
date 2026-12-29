@@ -40,6 +40,8 @@ export const DEFAULT_PARAMS: Params = {
   vocal: 0.9,
   monitor: 1,
   record_latency_ms: -1,
+  mic_channel: 0,
+  duet: 0,
   drone: 0,
 };
 
@@ -56,7 +58,18 @@ export interface Preset {
   values: Params;
 }
 
-export const TUNE_PRESETS: Preset[] = [
+/**
+ * Neutral values for every pitch-section setting. Each tune preset is applied
+ * on top of these, so switching presets never leaves a previous one's pitch
+ * shift, vibrato or harmonies behind.
+ */
+const TUNE_BASE: Params = Object.fromEntries(
+  Object.entries(DEFAULT_PARAMS).filter(
+    ([k]) => (k.startsWith("tune_") || k.startsWith("harmony_") || k === "doubler") && k !== "tune_key" && k !== "tune_scale" && k !== "tune_sensitivity",
+  ),
+);
+
+const TUNE_RAW: Preset[] = [
   {
     name: "Natural",
     hint: "Gentle, transparent correction",
@@ -93,6 +106,8 @@ export const TUNE_PRESETS: Preset[] = [
     values: { tune_enabled: 1, tune_retune_ms: 10, tune_transpose: -10, tune_formant: -6, harmony_a: 0, harmony_b: 0, doubler: 0.2 },
   },
 ];
+
+export const TUNE_PRESETS: Preset[] = TUNE_RAW.map((p) => ({ ...p, values: { ...TUNE_BASE, ...p.values } }));
 
 export const FX_PRESETS: Preset[] = [
   {
